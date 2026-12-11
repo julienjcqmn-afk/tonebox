@@ -1,0 +1,17 @@
+Tonebox for Logic Pro (Apple Silicon)
+
+1. Quit Logic.
+2. Copy Tonebox.component to:  ~/Library/Audio/Plug-Ins/Components/
+   (In Finder: Go > Go to Folder..., paste the path. Create the folder if it doesn't exist.)
+3. This build is not notarized by Apple, so macOS may block it. Open Terminal and run:
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/Tonebox.component
+4. Start Logic. Select an audio region, then in the region inspector (or the region's
+   menu) choose ARA > Tonebox. Double-click the region to open the editor at the bottom.
+
+Editing:
+- Drag a note up/down: changes pitch, snaps to semitones (hold Option/Alt for free).
+- Drag sideways: moves the note in time. Drag its right edge: makes it longer/shorter.
+- Double-click a note: snaps it exactly onto the semitone.
+- Up/Down arrows: move selected notes 1 semitone (Option + arrows: 10 cents).
+- Backspace: reset selected notes. Cmd+A: select all.
+- Right panel: pitch drift, vibrato, formant, volume for the selected notes; "Tune all notes" to a key.

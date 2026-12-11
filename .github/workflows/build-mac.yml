@@ -1,0 +1,39 @@
+name: Build Mac plugin
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-14          # Apple Silicon
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+
+      - name: Build (engine tests, AU, VST3)
+        run: cmake --build build --config Release --target engine_tests Tonebox_AU Tonebox_VST3 -- -quiet
+
+      - name: Engine tests
+        run: cd build && ./Release/engine_tests
+
+      - name: Sign (ad-hoc) and validate the AU like Logic does
+        run: |
+          AU=$(find build -name "Tonebox.component" -path "*Release*" | head -1)
+          VST=$(find build -name "Tonebox.vst3" -path "*Release*" | head -1)
+          codesign --force --deep -s - "$AU"; codesign --force --deep -s - "$VST"
+          mkdir -p ~/Library/Audio/Plug-Ins/Components && cp -R "$AU" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          auval -v aufx Tbx1 Jksh
+          mkdir -p dist && cp -R "$AU" "$VST" dist/
+          cp packaging/INSTALL.txt dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tonebox-mac
+          path: dist/

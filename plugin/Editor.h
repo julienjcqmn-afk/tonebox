@@ -1,0 +1,77 @@
+// Tonebox editor UI: a piano roll with note "blobs" over the pitch curve, plus a side panel.
+// Works on a Session, so it is shared by the ARA plugin and the test harness.
+#pragma once
+#include <juce_gui_basics/juce_gui_basics.h>
+#include <set>
+#include "Session.h"
+
+namespace tonebox {
+
+class PianoRoll : public juce::Component {
+ public:
+  explicit PianoRoll(Session& s);
+  void refresh();                         // notes/analysis changed
+  void setPlayhead(double seconds);       // -1 = hidden
+  std::set<int> selection() const { return selected_; }
+  void setSelection(std::set<int> s) { selected_ = std::move(s); repaint(); if (onSelection) onSelection(); }
+  void fitToContent();
+  std::function<void()> onSelection, onEdited;
+  Edits& liveEdits() { return edits_; }
+
+  void paint(juce::Graphics&) override;
+  void mouseDown(const juce::MouseEvent&) override;
+  void mouseDrag(const juce::MouseEvent&) override;
+  void mouseUp(const juce::MouseEvent&) override;
+  void mouseDoubleClick(const juce::MouseEvent&) override;
+  void mouseMove(const juce::MouseEvent&) override;
+  void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+  bool keyPressed(const juce::KeyPress&) override;
+
+ private:
+  static constexpr int keyboardWidth = 44;
+  float xOf(double sec) const; double secOf(float x) const;
+  float yOf(double midi) const; double midiOf(float y) const;
+  juce::Rectangle<float> blobRect(const Note& n) const;
+  const Note* noteAt(juce::Point<float> p, bool* onRightEdge = nullptr) const;
+  NoteEdit& editFor(int id) { return edits_.notes[id]; }
+  double displayedPitch(const Note& n) const;
+
+  Session& session_;
+  std::vector<Note> notes_;
+  std::shared_ptr<const Analysis> analysis_;
+  Edits edits_;
+  std::set<int> selected_;
+  double t0_ = 0, t1_ = 4, p0_ = 48, p1_ = 72, playhead_ = -1;
+
+  enum class Drag { none, move, stretch, marquee } drag_ = Drag::none;
+  juce::Point<float> dragStart_; juce::Rectangle<float> marquee_;
+  std::map<int, NoteEdit> dragOrigin_;
+  int dragAnchor_ = 0; bool moved_ = false;
+};
+
+class EditorComponent : public juce::Component, private juce::Timer {
+ public:
+  explicit EditorComponent(Session& s);
+  ~EditorComponent() override;
+  void resized() override;
+  void paint(juce::Graphics&) override;
+  void setPlayhead(double seconds) { roll_.setPlayhead(seconds); }
+  PianoRoll& roll() { return roll_; }
+
+ private:
+  void timerCallback() override;
+  void updatePanel();
+  void applyToSelection(const std::function<void(NoteEdit&)>& f);
+  void commit();
+
+  Session& session_;
+  PianoRoll roll_;
+  juce::Label title_, status_, selectionInfo_;
+  juce::Slider drift_, vibrato_, formant_, gain_, amount_;
+  juce::Label driftL_, vibratoL_, formantL_, gainL_, amountL_, tuneL_;
+  juce::TextButton snap_{"Snap to semitone"}, reset_{"Reset notes"}, tune_{"Tune all notes"};
+  juce::ComboBox key_, scale_;
+  juce::LookAndFeel_V4 laf_;
+};
+
+}  // namespace tonebox

@@ -1,0 +1,224 @@
+// Tonebox as an ARA plugin (Logic Pro: AU with ARA; also VST3+ARA hosts).
+// Each ARA audio modification (= one clip's editable version) owns a Session. The playback renderer
+// plays the Session's latest render; the editor shows the clip selected in the host.
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include "Editor.h"
+#include "Session.h"
+
+using namespace juce;
+
+namespace tonebox {
+
+// ---------- model ----------
+class ToneboxModification final : public ARAAudioModification, private ARAAudioSource::Listener {
+ public:
+  ToneboxModification(ARAAudioSource* source, ARA::ARAAudioModificationHostRef ref, const ARAAudioModification* clone)
+      : ARAAudioModification(source, ref, clone) {
+    if (clone) session.setEdits(static_cast<const ToneboxModification*>(clone)->session.edits());
+    source->addListener(this);
+    if (source->isSampleAccessEnabled()) loadAudio();
+  }
+  ~ToneboxModification() override { getAudioSource()->removeListener(this); }
+
+  Session session;
+
+ private:
+  void didEnableAudioSourceSamplesAccess(ARAAudioSource*, bool enable) override { if (enable) loadAudio(); }
+
+  void loadAudio() {
+    auto* src = getAudioSource();
+    session.setAudioLoader([src] {
+      // read the whole clip (non-realtime background thread), mix to mono
+      ARAAudioSourceReader reader(src);
+      const auto len = int(src->getSampleCount()); const int ch = int(src->getChannelCount());
+      AudioBuffer<float> buf(ch, len);
+      if (!reader.read(&buf, 0, len, 0, true, true)) throw std::runtime_error("could not read audio");
+      Audio a; a.sample_rate = int(src->getSampleRate()); a.samples.resize(size_t(len));
+      for (int i = 0; i < len; ++i) { double s = 0; for (int c = 0; c < ch; ++c) s += buf.getSample(c, i); a.samples[size_t(i)] = s / ch; }
+      return a;
+    });
+  }
+};
+
+// ---------- playback ----------
+class ToneboxPlaybackRenderer final : public ARAPlaybackRenderer {
+ public:
+  using ARAPlaybackRenderer::ARAPlaybackRenderer;
+  void prepareToPlay(double sr, int, int ch, AudioProcessor::ProcessingPrecision, AlwaysNonRealtime) override {
+    sampleRate = sr; numChannels = ch;
+  }
+  bool processBlock(AudioBuffer<float>& buffer, AudioProcessor::Realtime, const AudioPlayHead::PositionInfo& pos) noexcept override {
+    buffer.clear();
+    if (!pos.getIsPlaying()) return true;
+    const auto n = buffer.getNumSamples();
+    const auto block = Range<int64>::withStartAndLength(pos.getTimeInSamples().orFallback(0), n);
+    bool ok = true;
+    for (auto* region : getPlaybackRegions()) {
+      auto* mod = region->getAudioModification<ToneboxModification>();
+      auto audio = mod->session.rendered();  // lock-free snapshot of the latest render
+      if (!audio) continue;
+      if (audio->sample_rate != int(std::lround(sampleRate))) { ok = false; continue; }  // TODO: resample
+      const auto play = region->getSampleRange(sampleRate, ARAPlaybackRegion::IncludeHeadAndTail::no);
+      auto range = block.getIntersectionWith(play);
+      if (range.isEmpty()) continue;
+      const int64 offset = region->getStartInAudioModificationSamples() - play.getStart();
+      for (int64 s = range.getStart(); s < range.getEnd(); ++s) {
+        const int64 src = s + offset;
+        const float v = (src >= 0 && src < int64(audio->samples.size())) ? float(audio->samples[size_t(src)]) : 0.0f;
+        for (int c = 0; c < numChannels; ++c) buffer.addSample(c, int(s - block.getStart()), v);
+      }
+    }
+    return ok;
+  }
+  using ARAPlaybackRenderer::processBlock;
+
+ private:
+  double sampleRate = 44100; int numChannels = 2;
+};
+
+// ---------- document controller (also stores edits in the host project) ----------
+class ToneboxDocumentController final : public ARADocumentControllerSpecialisation {
+ public:
+  using ARADocumentControllerSpecialisation::ARADocumentControllerSpecialisation;
+
+ protected:
+  ARAAudioModification* doCreateAudioModification(ARAAudioSource* s, ARA::ARAAudioModificationHostRef ref,
+                                                  const ARAAudioModification* clone) noexcept override {
+    return new ToneboxModification(s, ref, clone);
+  }
+  ARAPlaybackRenderer* doCreatePlaybackRenderer() noexcept override { return new ToneboxPlaybackRenderer(getDocumentController()); }
+
+  bool doStoreObjectsToStream(ARAOutputStream& out, const ARAStoreObjectsFilter* filter) noexcept override {
+    const auto& mods = filter->getAudioModificationsToStore<ToneboxModification>();
+    if (!out.writeInt(1) || !out.writeInt64(int64(mods.size()))) return false;  // format version 1
+    for (auto* m : mods)
+      if (!out.writeString(m->getPersistentID()) || !out.writeString(m->session.editsToJson())) return false;
+    return true;
+  }
+  bool doRestoreObjectsFromStream(ARAInputStream& in, const ARARestoreObjectsFilter* filter) noexcept override {
+    if (in.readInt() != 1) return false;
+    const auto count = in.readInt64();
+    for (int64 i = 0; i < count && !in.failed(); ++i) {
+      const String id = in.readString(), json = in.readString();
+      if (auto* m = filter->getAudioModificationToRestoreStateWithID<ToneboxModification>(id.getCharPointer()))
+        m->session.setEditsFromJson(json);
+    }
+    return !in.failed();
+  }
+};
+
+// ---------- processor + editor ----------
+class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAExtension {
+ public:
+  ToneboxProcessor()
+      : AudioProcessor(BusesProperties().withInput("Input", AudioChannelSet::stereo(), true)
+                                        .withOutput("Output", AudioChannelSet::stereo(), true)) {}
+  const String getName() const override { return "Tonebox"; }
+  void prepareToPlay(double sr, int block) override { prepareToPlayForARA(sr, block, getMainBusNumOutputChannels(), getProcessingPrecision()); }
+  void releaseResources() override { releaseResourcesForARA(); }
+  bool isBusesLayoutSupported(const BusesLayout& l) const override {
+    auto o = l.getMainOutputChannelSet(); return (o == AudioChannelSet::mono() || o == AudioChannelSet::stereo()) && l.getMainInputChannelSet() == o;
+  }
+  void processBlock(AudioBuffer<float>& buffer, MidiBuffer& midi) override {
+    ScopedNoDenormals nd;
+    if (auto* ph = getPlayHead()) if (auto p = ph->getPosition()) {
+      songSeconds.store(p->getTimeInSeconds().orFallback(-1)); playing.store(p->getIsPlaying());
+    }
+    if (!processBlockForARA(buffer, isRealtime(), getPlayHead())) processBlockBypassed(buffer, midi);
+  }
+  using AudioProcessor::processBlock;
+  double getTailLengthSeconds() const override {
+    double t = 0; getTailLengthSecondsForARA(t); return t;
+  }
+  bool acceptsMidi() const override { return false; }
+  bool producesMidi() const override { return false; }
+  int getNumPrograms() override { return 1; }
+  int getCurrentProgram() override { return 0; }
+  void setCurrentProgram(int) override {}
+  const String getProgramName(int) override { return {}; }
+  void changeProgramName(int, const String&) override {}
+  void getStateInformation(MemoryBlock&) override {}   // edits live in the ARA document (host project)
+  void setStateInformation(const void*, int) override {}
+  bool hasEditor() const override { return true; }
+  AudioProcessorEditor* createEditor() override;
+
+  std::atomic<double> songSeconds{-1};
+  std::atomic<bool> playing{false};
+};
+
+class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEditorARAExtension,
+                            private ARAEditorView::Listener, private ARAAudioModification::Listener,
+                            private ARAPlaybackRegion::Listener, private Timer {
+ public:
+  explicit ToneboxEditor(ToneboxProcessor& p) : AudioProcessorEditor(&p), AudioProcessorEditorARAExtension(&p), proc(p) {
+    if (auto* view = getARAEditorView()) {
+      view->addListener(this);
+      onNewSelection(view->getViewSelection());  // what's selected when the window opens
+    }
+    setResizable(true, false); setResizeLimits(700, 400, 4000, 2400);
+    setSize(1100, 620); startTimerHz(30);
+  }
+  ~ToneboxEditor() override { detach(); if (auto* v = getARAEditorView()) v->removeListener(this); }
+
+  void paint(Graphics& g) override {
+    g.fillAll(Colour(0xff15171c));
+    if (editor) return;
+    g.setColour(Colour(0xffc9ced8)); g.setFont(FontOptions(16.0f));
+    g.drawFittedText(isARAEditorView() ? "Select a region in Logic to edit it with Tonebox."
+                                       : "Tonebox works through ARA. In Logic Pro, choose Tonebox as an ARA plugin\n"
+                                         "on an audio track (it appears in the region's ARA menu).",
+                     getLocalBounds().reduced(30), Justification::centred, 3);
+  }
+  void resized() override { if (editor) editor->setBounds(getLocalBounds()); }
+
+ private:
+  void onNewSelection(const ARAViewSelection& sel) override {
+    const auto& regions = sel.getPlaybackRegions<ARAPlaybackRegion>();
+    if (regions.empty()) return;  // keep showing the last clip
+    auto* newRegion = regions.front();
+    auto* mod = newRegion->getAudioModification<ToneboxModification>();
+    if (newRegion == region) return;
+    detach();
+    region = newRegion; region->addListener(this);
+    if (mod != currentMod) {
+      currentMod = mod; currentMod->addListener(this);
+      editor = std::make_unique<EditorComponent>(mod->session);
+      addAndMakeVisible(*editor);
+    } else currentMod->addListener(this);
+    resized(); repaint();
+  }
+  // the host may delete the clip we're showing: drop everything that points at it
+  void detach() {
+    if (region) region->removeListener(this);
+    if (currentMod) currentMod->removeListener(this);
+    region = nullptr;
+  }
+  void willDestroyPlaybackRegion(ARAPlaybackRegion* r) override { if (r == region) { r->removeListener(this); region = nullptr; } }
+  void willDestroyAudioModification(ARAAudioModification* m) override {
+    if (m != currentMod) return;
+    detach(); currentMod->removeListener(this); editor.reset(); currentMod = nullptr; repaint();
+  }
+  void timerCallback() override {
+    if (!editor || !region) return;
+    double song = proc.songSeconds.load();
+    // song time -> time inside the clip being shown
+    double t = song < 0 ? -1 : song - region->getStartInPlaybackTime() + region->getStartInAudioModificationTime();
+    editor->setPlayhead(t);
+  }
+
+  ToneboxProcessor& proc;
+  std::unique_ptr<EditorComponent> editor;
+  ToneboxModification* currentMod = nullptr;
+  ARAPlaybackRegion* region = nullptr;
+};
+
+AudioProcessorEditor* ToneboxProcessor::createEditor() { return new ToneboxEditor(*this); }
+
+}  // namespace tonebox
+
+const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory() {
+  return juce::ARADocumentControllerSpecialisation::createARAFactory<tonebox::ToneboxDocumentController>();
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new tonebox::ToneboxProcessor(); }

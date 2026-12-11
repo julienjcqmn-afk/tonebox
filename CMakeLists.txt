@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.22)
+project(Tonebox VERSION 0.1.0 LANGUAGES C CXX)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# WORLD vocoder (BSD), compiled as a static library
+file(GLOB WORLD_SRC third_party/World/src/*.cpp)
+list(FILTER WORLD_SRC EXCLUDE REGEX "synthesisrealtime|codec")
+add_library(world STATIC ${WORLD_SRC})
+target_include_directories(world PUBLIC third_party/World/src)
+
+add_library(tonebox_engine STATIC engine/audio.cpp engine/analysis.cpp engine/render.cpp)
+target_link_libraries(tonebox_engine PUBLIC world)
+target_compile_options(tonebox_engine PRIVATE -Wall -Wextra)
+
+add_executable(tonebox cli/tonebox.cpp)
+target_link_libraries(tonebox tonebox_engine)
+
+add_executable(engine_tests tests/engine_tests.cpp)
+target_link_libraries(engine_tests tonebox_engine)
+
+# ---------- plugin (JUCE + ARA) ----------
+option(TONEBOX_PLUGIN "Build the JUCE/ARA plugin and tools" ON)
+if(TONEBOX_PLUGIN)
+  add_subdirectory(third_party/JUCE EXCLUDE_FROM_ALL)
+  juce_set_ara_sdk_path("${CMAKE_CURRENT_SOURCE_DIR}/third_party/ARA_SDK")
+  if(APPLE)
+    set(TONEBOX_FORMATS AU VST3)
+  else()
+    set(TONEBOX_FORMATS VST3)
+  endif()
+  juce_add_plugin(Tonebox
+    COMPANY_NAME "Jackysheitan"
+    PRODUCT_NAME "Tonebox"
+    PLUGIN_MANUFACTURER_CODE Jksh
+    PLUGIN_CODE Tbx1
+    FORMATS ${TONEBOX_FORMATS}
+    IS_ARA_EFFECT TRUE
+    ARA_ANALYSIS_TYPES "kARAContentTypeNotes"
+    ARA_TRANSFORMATION_FLAGS "kARAPlaybackTransformationTimestretch"
+    NEEDS_MIDI_INPUT FALSE NEEDS_MIDI_OUTPUT FALSE IS_SYNTH FALSE
+    COPY_PLUGIN_AFTER_BUILD FALSE)
+  target_sources(Tonebox PRIVATE plugin/ARAPlugin.cpp plugin/Session.cpp plugin/Editor.cpp)
+  target_compile_definitions(Tonebox PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+  target_link_libraries(Tonebox PRIVATE tonebox_engine juce::juce_audio_utils juce::juce_audio_formats
+    PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+  juce_add_console_app(tonebox_snapshot PRODUCT_NAME "tonebox_snapshot")
+  target_sources(tonebox_snapshot PRIVATE tools/snapshot.cpp plugin/Session.cpp plugin/Editor.cpp)
+  target_compile_definitions(tonebox_snapshot PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1)
+  target_link_libraries(tonebox_snapshot PRIVATE tonebox_engine juce::juce_gui_basics)
+endif()
