@@ -62,7 +62,7 @@ Audio render(const Analysis& a, const std::vector<Note>& notes, const Edits& edi
     if (!ne.is_identity()) any = true;
     if (ne.time_shift != 0 || ne.stretch != 1) timing = true;
   }
-  if (!any) return a.source;
+  if (!any || N == 0 || notes.empty()) return a.source;  // nothing (editable) to change
 
   // Per input frame: pitch delta (semitones), formant (semitones), gain (dB), and "edited" weight.
   std::vector<double> dpitch(N, 0), dform(N, 0), dgain(N, 0), touched(N, 0);

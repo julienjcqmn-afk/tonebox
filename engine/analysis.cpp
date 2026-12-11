@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <stdexcept>
 #include "tonebox.h"
 #include "world/cheaptrick.h"
 #include "world/d4c.h"
@@ -23,6 +24,8 @@ std::string note_name(double midi) {
 }
 
 Analysis analyze(const Audio& audio, const AnalyzeOptions& opt) {
+  if (!(opt.frame_period_ms > 0) || audio.sample_rate < 8000) throw std::invalid_argument("bad analysis settings or sample rate");
+  if (audio.samples.size() < size_t(audio.sample_rate / 10)) throw std::invalid_argument("audio too short to analyse (< 0.1 s)");
   Analysis a; a.sample_rate = audio.sample_rate; a.frame_period_ms = opt.frame_period_ms; a.source = audio;
   const int n = int(audio.samples.size()), fs = audio.sample_rate;
   HarvestOption ho; InitializeHarvestOption(&ho);

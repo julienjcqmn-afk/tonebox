@@ -32,6 +32,7 @@ class ToneboxModification final : public ARAAudioModification, private ARAAudioS
       // read the whole clip (non-realtime background thread), mix to mono
       ARAAudioSourceReader reader(src);
       const auto len = int(src->getSampleCount()); const int ch = int(src->getChannelCount());
+      if (ch < 1 || len < 1) throw std::runtime_error("empty audio source");
       AudioBuffer<float> buf(ch, len);
       if (!reader.read(&buf, 0, len, 0, true, true)) throw std::runtime_error("could not read audio");
       Audio a; a.sample_rate = int(src->getSampleRate()); a.samples.resize(size_t(len));

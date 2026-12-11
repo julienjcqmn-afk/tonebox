@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include "../engine/tonebox.h"
 
 using namespace tonebox;
@@ -141,6 +142,22 @@ int main() {
     const Note* n1 = note_at(r.notes, r.an, 0.4);
     check(n1 && std::fabs(n1->start * r.an.frame_seconds() - notes[0].start * a.frame_seconds()) < 0.02, "note 1 timing unchanged (s)",
           n1 ? n1->start * r.an.frame_seconds() : 0, notes[0].start * a.frame_seconds()); }
+
+  std::printf("Edge cases\n");
+  { Audio silent; silent.sample_rate = 44100; silent.samples.assign(44100, 0.0);
+    Analysis sa = analyze(silent); auto sn = detect_notes(sa);
+    check(sn.empty(), "silent audio -> no notes", double(sn.size()), 0);
+    Edits ed; ed.notes[1].pitch_shift = 3; ed.notes[2].stretch = 2;  // edits for notes that don't exist
+    Audio out = render(sa, sn, ed);
+    check(out.samples == silent.samples, "edits on silent audio are ignored safely", out.samples == silent.samples, 1); }
+  { Audio tiny; tiny.sample_rate = 44100; tiny.samples.assign(400, 0.1); bool threw = false;
+    try { analyze(tiny); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "10 ms clip is refused cleanly (no crash)", threw, 1); }
+  { Audio noise; noise.sample_rate = 44100; noise.samples.resize(44100 * 2); std::mt19937 r(3); std::uniform_real_distribution<double> u(-0.3, 0.3);
+    for (double& x : noise.samples) x = u(r);
+    Analysis na = analyze(noise); auto nn = detect_notes(na); Edits ed; for (auto& n : nn) ed.notes[n.id].pitch_shift = 1;
+    Audio out = render(na, nn, ed);
+    check(out.samples.size() == noise.samples.size(), "pure noise: analysis + edit run without crashing", double(nn.size()), -1); }
 
   std::printf("\n%s (%d failure%s)\n", failures ? "SOME TESTS FAILED" : "ALL TESTS PASSED", failures, failures == 1 ? "" : "s");
   return failures ? 1 : 0;
