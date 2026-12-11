@@ -205,6 +205,12 @@ void PianoRoll::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheel
     double dt = -(w.deltaX) * (t1_ - t0_) * 0.5, dp = w.deltaY * (p1_ - p0_) * 0.3;
     t0_ += dt; t1_ += dt; p0_ += dp; p1_ += dp;
   }
+  // keep the view sane: 50 ms .. 1 hour wide, 3 .. 96 semitones tall (no collapsed or flipped ranges)
+  auto limitSpan = [](double& lo, double& hi, double minW, double maxW) {
+    double mid = (lo + hi) / 2, w = juce::jlimit(minW, maxW, std::isfinite(hi - lo) ? hi - lo : maxW);
+    lo = mid - w / 2; hi = mid + w / 2;
+  };
+  limitSpan(t0_, t1_, 0.05, 3600); limitSpan(p0_, p1_, 3, 96);
   repaint();
 }
 
