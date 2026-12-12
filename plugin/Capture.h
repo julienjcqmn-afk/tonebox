@@ -17,8 +17,9 @@ class Capture {
   enum class Mode { idle, armed, recording, done };
 
   // ---- message thread ----
-  // Prepare a buffer for up to maxSeconds; recording starts at the next block where the song is playing.
-  void arm(double sampleRate, double maxSeconds);
+  // Prepare a buffer for up to maxSeconds of 1 or 2 channels; recording starts at the next block where
+  // the song is playing.
+  void arm(double sampleRate, double maxSeconds, int channels = 2);
   // Stop recording now (or cancel if nothing was recorded yet).
   void stop();
   // If a take has finished, hand it over (once). Returns true with the audio and its song start position.
@@ -36,12 +37,11 @@ class Capture {
   void process(juce::AudioBuffer<float>& buffer, bool playing, juce::int64 songSample, double sampleRate, const Session& session) noexcept;
 
  private:
-  std::vector<float> buf_;
+  std::vector<std::vector<float>> buf_;  // one per recorded channel
   double sr_ = 0;
   std::atomic<Mode> mode_{Mode::idle};
   std::atomic<bool> inProcess_{false};
   std::atomic<juce::int64> recStart_{0}, written_{0}, playStart_{0};
-  std::atomic<bool> playing_{false};
 };
 
 // Saving the take + edits inside the host project (plugin state).

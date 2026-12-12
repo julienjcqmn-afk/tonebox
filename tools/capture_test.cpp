@@ -89,6 +89,87 @@ int main(int argc, char** argv) {
   check(editsFromJson(json).notes.at(session.notes().at(1).id).pitch_shift == 2, "edits restored");
   check(!loadTakeState(mb.getData(), int(mb.getSize()) / 2, back, bstart, json), "a truncated save is refused, not misread");
   check(!loadTakeState("garbage!", 8, back, bstart, json), "junk state is refused");
+  {  // damaged data claiming a 1-hour stereo take: refused without trying to hold it all
+    juce::MemoryBlock bad;
+    { juce::MemoryOutputStream raw(bad, false); raw.writeInt(0x31584254); raw.writeInt(2);
+      juce::GZIPCompressorOutputStream z(raw, 6);
+      z.writeInt64(0); z.writeInt(192000); z.writeInt64(juce::int64(192000) * 3599); z.writeInt(2);
+      for (int i = 0; i < 1000; ++i) z.writeFloat(0.1f);
+      z.flush(); }
+    Audio keep = back; juce::int64 ks = bstart; juce::String kj = json;
+    check(!loadTakeState(bad.getData(), int(bad.getSize()), back, bstart, json), "a save claiming far more audio than it holds is refused");
+    check(back.samples == keep.samples && bstart == ks && json == kj, "a refused save leaves what was loaded before alone");
+  }
+
+  {  // a project saved by Tonebox before stereo (format 1: mono) still opens
+    juce::MemoryBlock old;
+    { juce::MemoryOutputStream raw(old, false); raw.writeInt(0x31584254); raw.writeInt(1);
+      juce::GZIPCompressorOutputStream z(raw, 6);
+      z.writeInt64(start); z.writeInt(take.sample_rate); z.writeInt64(juce::int64(take.samples.size()));
+      for (double v : take.samples) z.writeFloat(float(v));
+      z.writeString(session.editsToJson()); z.writeInt(0x21444E45); z.flush(); }
+    Audio o; juce::int64 os = 0; juce::String oj;
+    check(loadTakeState(old.getData(), int(old.getSize()), o, os, oj) && o.samples == take.samples && o.channel_count() == 1,
+          "a take saved by the older (mono) version still opens");
+  }
+
+  std::printf("Stereo\n");
+  {
+    // left = the vocal, right = the vocal quieter and a little later: a real stereo recording
+    auto L = [&](juce::int64 t) { return voiceAt(t); };
+    auto R = [&](juce::int64 t) { return 0.5f * voiceAt(t - 30); };
+    Capture sc; Session ss;
+    auto playLR = [&](juce::int64 from, double seconds, bool playing, auto inL, auto inR, std::vector<float>* outL, std::vector<float>* outR) {
+      const int block = 512; const juce::int64 total = juce::int64(seconds * sr);
+      juce::AudioBuffer<float> buf(2, block);
+      for (juce::int64 t = 0; t < total; t += block) {
+        const int n = int(std::min<juce::int64>(block, total - t));
+        buf.setSize(2, n, false, false, true);
+        for (int i = 0; i < n; ++i) { buf.setSample(0, i, inL(from + t + i)); buf.setSample(1, i, inR(from + t + i)); }
+        sc.process(buf, playing, from + t, sr, ss);
+        for (int i = 0; i < n; ++i) { if (outL) outL->push_back(buf.getSample(0, i)); if (outR) outR->push_back(buf.getSample(1, i)); }
+      }
+    };
+    sc.arm(sr, 60, 2);
+    playLR(songStart, dur, true, L, R, nullptr, nullptr);
+    sc.stop();
+    Audio st; juce::int64 sst = 0;
+    check(sc.takeFinished(st, sst) && st.channel_count() == 2, "a stereo input gives a stereo take", st.channel_count());
+    double eL = 0, eR = 0;
+    for (size_t i = 0; i < voice.samples.size(); ++i) {
+      eL = std::max(eL, std::abs(st.channel(0)[i] - double(L(songStart + juce::int64(i)))));
+      eR = std::max(eR, std::abs(st.channel(1)[i] - double(R(songStart + juce::int64(i)))));
+    }
+    check(eL < 1e-6 && eR < 1e-6, "left and right recorded separately", std::max(eL, eR));
+    sc.setPlayback(sst); ss.setAudio(st);
+    for (int i = 0; i < 1200 && ss.state() != Session::State::ready; ++i) juce::Thread::sleep(50);
+    auto se = ss.edits(); se.notes[ss.notes().at(1).id].pitch_shift = 2; ss.setEdits(se);
+    juce::Thread::sleep(100);
+    for (int i = 0; i < 1200 && ss.renderPending(); ++i) juce::Thread::sleep(50);
+    auto r = ss.rendered();
+    check(r && r->channel_count() == 2, "the edited take is still stereo", r ? r->channel_count() : 0);
+    std::vector<float> oL, oR;
+    playLR(songStart, dur - 0.5, true, [](juce::int64) { return 0.0f; }, [](juce::int64) { return 0.0f; }, &oL, &oR);
+    double pL = 0, pR = 0;
+    for (size_t i = 0; i < oL.size(); ++i) {
+      pL = std::max(pL, std::abs(double(oL[i]) - r->channel(0)[i]));
+      pR = std::max(pR, std::abs(double(oR[i]) - r->channel(1)[i]));
+    }
+    check(pL < 1e-6 && pR < 1e-6, "playback: left plays left, right plays right", std::max(pL, pR));
+    double sumL = 0, sumR = 0; for (size_t i = 0; i < oL.size(); ++i) { sumL += oL[i] * oL[i]; sumR += oR[i] * oR[i]; }
+    check(std::abs(10 * std::log10(sumR / sumL) + 6.02) < 0.5, "balance kept (right 6 dB quieter)", 10 * std::log10(sumR / sumL));
+    auto smb = saveTakeState(st, sst, ss.editsToJson());
+    Audio sb; juce::int64 sbs = 0; juce::String sj;
+    check(loadTakeState(smb.getData(), int(smb.getSize()), sb, sbs, sj) && sb.channel_count() == 2 && sb.channel(1).size() == st.channel(1).size(),
+          "stereo take saved and restored with both sides");
+    double rr = 0; for (size_t i = 0; i < st.channel(1).size(); ++i) rr = std::max(rr, std::abs(sb.channel(1)[i] - st.channel(1)[i]));
+    check(rr < 1e-6, "restored right side identical", rr);
+    // a mono track: both sides equal -> stored as mono
+    sc.arm(sr, 60, 2);
+    playLR(songStart, 0.6, true, L, L, nullptr, nullptr); sc.stop();
+    Audio mt; juce::int64 ms = 0;
+    check(sc.takeFinished(mt, ms) && mt.channel_count() == 1, "same signal on both sides is kept as mono", mt.channel_count());
+  }
 
   std::printf("Cancel / re-record\n");
   cap.arm(sr, 60); cap.stop();

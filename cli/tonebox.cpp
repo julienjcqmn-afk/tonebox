@@ -24,7 +24,7 @@ static json notes_json(const Analysis& a, const std::vector<Note>& notes) {
   for (const Note& n : notes)
     j["notes"].push_back({{"id", n.id}, {"start", n.start * a.frame_seconds()}, {"end", n.end * a.frame_seconds()},
                           {"pitch", n.pitch}, {"name", note_name(n.pitch)}, {"drift", n.drift},
-                          {"vibrato_depth", n.vibrato_depth}, {"vibrato_rate", n.vibrato_rate}, {"track", n.track}});
+                          {"vibrato_depth", n.vibrato_depth}, {"vibrato_rate", n.vibrato_rate}, {"track", n.track}, {"level_db", n.level_db}});
   std::vector<double> curve; for (double f : a.f0) curve.push_back(f > 0 ? hz_to_midi(f) : 0);
   j["pitch_curve"] = curve;
   return j;

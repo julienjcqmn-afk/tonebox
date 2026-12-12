@@ -192,7 +192,7 @@ class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAEx
   void setStateInformation(const void* data, int size) override {
     Audio a; int64 start = 0; String json;
     if (!loadTakeState(data, size, a, start, json)) { if (size > 0) tbLog("saved take could not be read"); return; }
-    tbLog("restored take: " + String(a.samples.size()) + " samples");
+    tbLog("restored take: " + String(a.samples.size()) + " samples, " + String(a.channel_count()) + " ch");
     useTake(std::move(a), start);
     session.setEditsFromJson(json);
   }
@@ -214,7 +214,7 @@ class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAEx
     Audio a; int64 start = 0;
     if (!capture.takeFinished(a, start)) return;
     if (a.samples.size() < size_t(a.sample_rate / 2)) { tbLog("take too short, ignored"); return; }
-    tbLog("take recorded: " + String(a.samples.size()) + " samples from song sample " + String(start));
+    tbLog("take recorded: " + String(a.samples.size()) + " samples, " + String(a.channel_count()) + " ch, from song sample " + String(start));
     session.setEdits({});
     useTake(std::move(a), start);
   }
@@ -238,7 +238,7 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
     if (!araListening) {  // record-first mode (Ableton Live, or any host without ARA); switches to ARA if the host connects later
       recordButton.onClick = [this] {
         if (proc.capture.mode() == Capture::Mode::idle || proc.capture.mode() == Capture::Mode::done) {
-          proc.capture.arm(proc.sampleRate.load(), ToneboxProcessor::maxTakeSeconds);
+          proc.capture.arm(proc.sampleRate.load(), ToneboxProcessor::maxTakeSeconds, std::max(1, proc.getTotalNumInputChannels()));
         } else proc.capture.stop();
         updateRecordUi();
       };

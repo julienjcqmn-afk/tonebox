@@ -23,5 +23,9 @@
     share out of each STFT frame and puts it back shifted with phase-locked running phases. No timing/formant edits.
   - Stereo: analysis on the mono mix, edits applied to every channel alike; ARA reads/plays all channels.
   - Moved notes are straightened (drift 0) unless the user set drift (user decision); attack/release keep their wander.
-- Known gaps: host sample rate must equal the clip's (no resampling yet); no undo yet; record-first (non-ARA) capture
-  is still mono.
+- Record-first takes are stereo (identical sides are kept as mono); project state format 2 stores the channel
+  count, format 1 (mono) still loads. Arming preallocates 8 min per channel (~184 MB stereo at 48 kHz).
+- Chords limits (2026-12-12): low chords (around C3 and below) are poorly separated at the 4096-point resolution and
+  can be heard as lower notes; automatic mode may then call them "voice". A quiet melody note exactly an octave above
+  a held chord note is not found. Short faint blips inside held notes are dropped (< 0.3 s, 12 dB under).
+- Known gaps: host sample rate must equal the clip's (no resampling yet); no undo yet.

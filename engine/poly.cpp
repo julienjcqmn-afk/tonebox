@@ -285,9 +285,16 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
   // drop flickers: very short notes much quieter than what sounds with them (attack noise, release)
   { std::vector<Note> keep;
     for (const Note& n : notes) {
-      double louder = -200;
-      for (const Note& o : notes) if (&o != &n && o.start < n.end && o.end > n.start) louder = std::max(louder, o.level_db);
-      if ((n.end - n.start) * fsec < 0.15 && n.level_db < louder - 8) continue;
+      double louder = -200, holder = -200;  // holder: loudest note that holds on all around it
+      const int len = n.end - n.start;
+      for (const Note& o : notes) {
+        if (&o == &n || o.start >= n.end || o.end <= n.start) continue;
+        louder = std::max(louder, o.level_db);
+        if (o.start <= n.start && o.end >= n.end && (o.end - o.start) >= 3 * len) holder = std::max(holder, o.level_db);
+      }
+      if (len * fsec < 0.15 && n.level_db < louder - 8) continue;
+      // a brief, faint blip inside a long held note: beating between close overtones, not a note
+      if (len * fsec < 0.3 && n.level_db < holder - 12) continue;
       keep.push_back(n);
     }
     notes = std::move(keep); }

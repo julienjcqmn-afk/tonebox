@@ -81,14 +81,14 @@ static double snr_db(const std::vector<double>& ref, const std::vector<double>& 
 }
 
 // ---------- synthetic piano-ish tones for chords mode ----------
-struct Tone { double t0, t1, midi; };
+struct Tone { double t0, t1, midi; double gain = 1; };
 static Audio synth_piano(const std::vector<Tone>& tones, double dur) {
   const int fs = 44100; Audio a; a.sample_rate = fs; a.samples.assign(size_t(dur * fs), 0);
   std::mt19937 rng(11); std::normal_distribution<double> noise(0, 1);
   for (const Tone& t : tones) {
     const double f0 = midi_to_hz(t.midi), B = 0.0002;  // slight string stiffness: upper partials a bit sharp
     for (int h = 1; h <= 30 && h * f0 < 9000; ++h) {
-      double fh = h * f0 * std::sqrt(1 + B * h * h), amp = 0.18 / h, decay = 1.2 + 0.25 * h, ph = h * 1.3;
+      double fh = h * f0 * std::sqrt(1 + B * h * h), amp = 0.18 * t.gain / h, decay = 1.2 + 0.25 * h, ph = h * 1.3;
       for (size_t i = size_t(t.t0 * fs); i < size_t(t.t1 * fs) && i < a.samples.size(); ++i) {
         double u = double(i) / fs - t.t0, env = std::min(1.0, u / 0.005) * std::exp(-decay * u) * std::min(1.0, (t.t1 - double(i) / fs) / 0.05);
         a.samples[i] += amp * env * std::sin(2 * M_PI * fh * u + ph);
@@ -275,6 +275,25 @@ int main() {
       std::printf("  whole chord up 2: [%s]\n", list(d1).c_str());
       check(d1 == std::vector<double>{62, 66, 69}, "whole C major chord moved to D major", double(d1.size()), 3);
     } else check(false, "E4 in the first chord to edit", 0, 1);
+    // quick melody notes over a held chord, 9 dB quieter: real notes, they must all be kept
+    { std::vector<Tone> mt = {{0.1, 3.0, 60}, {0.1, 3.0, 64}, {0.1, 3.0, 67}};
+      const double mel[] = {72, 74, 76, 77, 79, 81, 79, 76};  // C5 and G5 double chord notes an octave up
+      for (int i = 0; i < 8; ++i) mt.push_back({0.5 + 0.25 * i, 0.5 + 0.25 * i + 0.2, mel[i], 0.35});
+      Audio ma = synth_piano(mt, 3.2); Analysis man = analyze(ma); auto mn = detect_notes(man);
+      write_wav("test-melody.wav", ma);
+      // the first one (C5, exactly an octave over the held C4 and quieter) has no harmonic of its own:
+      // reported, not required
+      int found = 0; bool c5 = false;
+      for (int i = 0; i < 8; ++i) {
+        auto v = notes_in(mn, man, 0.5 + 0.25 * i + 0.1);
+        bool hit = std::count(v.begin(), v.end(), mel[i]) > 0;
+        if (i == 0) c5 = hit; else found += hit;
+      }
+      auto held = notes_in(mn, man, 0.4);
+      std::printf("  melody over held chord: %d of 7 melody notes (+ octave-doubled C5: %s), held [%s]\n", found, c5 ? "found" : "missed", list(held).c_str());
+      check(man.mode == Mode::chords, "chord + melody analysed in chords mode", man.polyphony, 0.3);
+      check(found == 7, "quick quieter melody notes over a held chord all kept", found, 7);
+      check(held == std::vector<double>{60, 64, 67}, "held chord C4 E4 G4 found", double(held.size()), 3); }
   }
 
   std::printf("Edge cases\n");
