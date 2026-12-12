@@ -54,20 +54,30 @@ jobs:
           cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -quiet CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO
 
       - name: ARA test host against Tonebox (AU like Logic, VST3 like Studio One/Cubase)
+        timeout-minutes: 30
         run: |
           TH=$(find "$RUNNER_TEMP/ara" -name ARATestHost -type f -perm -u+x | head -1)
-          echo "test host: $TH"
-          rm -f ~/Library/Logs/Tonebox.log
-          set +e
-          "$TH" -au aufx Tbx1 Jksh -file "$PWD/examples/0-original.wav" > ara-au.log 2>&1; AU_RC=$?
-          "$TH" -vst3 ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3 -file "$PWD/examples/0-original.wav" > ara-vst3.log 2>&1; VST_RC=$?
-          set -e
-          cp ~/Library/Logs/Tonebox.log tonebox-plugin.log 2>/dev/null || echo "(no plug-in log)" > tonebox-plugin.log
-          echo "=== AU (exit $AU_RC)"; tail -60 ara-au.log
-          echo "=== VST3 (exit $VST_RC)"; tail -60 ara-vst3.log
-          echo "=== plug-in log"; tail -80 tonebox-plugin.log
-          mkdir -p ara-logs && cp ara-au.log ara-vst3.log tonebox-plugin.log ara-logs/
-          test $AU_RC -eq 0 -a $VST_RC -eq 0
+          mkdir -p ara-logs; rm -f ~/Library/Logs/Tonebox.log
+          WAV="$PWD/examples/0-original.wav"; FAIL=0
+          # one test case at a time, 3 minutes each, output shown live: a hang shows up as "TIMEOUT" on that case
+          run() {  # name, then the test host arguments
+            local name=$1; shift
+            echo "::group::$name"
+            "$TH" "$@" > "ara-logs/$name.log" 2>&1 & local pid=$!
+            local t=0; while kill -0 $pid 2>/dev/null && [ $t -lt 180 ]; do sleep 1; t=$((t+1)); done
+            if kill -0 $pid 2>/dev/null; then kill -9 $pid; echo "TIMEOUT after 180 s" >> "ara-logs/$name.log"; rc=124; else wait $pid; rc=$?; fi
+            cat "ara-logs/$name.log" | tail -40; echo "::endgroup::"
+            echo "$name: exit $rc"; echo "$name: exit $rc" >> ara-logs/summary.txt
+            [ $rc -eq 0 ] || FAIL=1
+          }
+          for tc in PropertyUpdates ContentUpdates ContentReading ModificationCloning Archiving PlaybackRendering EditorView Algorithms; do
+            run "au-$tc" -au aufx Tbx1 Jksh -test $tc -file "$WAV"
+          done
+          run "vst3-ContentReading" -vst3 ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3 -test ContentReading -file "$WAV"
+          run "vst3-PlaybackRendering" -vst3 ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3 -test PlaybackRendering -file "$WAV"
+          echo "=== summary"; cat ara-logs/summary.txt
+          echo "=== plug-in log"; tail -120 ~/Library/Logs/Tonebox.log 2>/dev/null | tee ara-logs/tonebox-plugin.log
+          exit $FAIL
 
       - uses: actions/upload-artifact@v4
         if: always()
