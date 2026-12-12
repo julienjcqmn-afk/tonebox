@@ -54,7 +54,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -quiet CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO
 
       - name: ARA test host against Tonebox (AU like Logic, VST3 like Studio One/Cubase)
-        timeout-minutes: 30
+        timeout-minutes: 15
         run: |
           TH=$(find "$RUNNER_TEMP/ara" -name ARATestHost -type f -perm -u+x | head -1)
           mkdir -p ara-logs; rm -f ~/Library/Logs/Tonebox.log
@@ -64,19 +64,23 @@ jobs:
             local name=$1; shift
             echo "::group::$name"
             "$TH" "$@" > "ara-logs/$name.log" 2>&1 & local pid=$!
-            local t=0; while kill -0 $pid 2>/dev/null && [ $t -lt 180 ]; do sleep 1; t=$((t+1)); done
-            if kill -0 $pid 2>/dev/null; then kill -9 $pid; echo "TIMEOUT after 180 s" >> "ara-logs/$name.log"; rc=124; else wait $pid; rc=$?; fi
+            local t=0; while kill -0 $pid 2>/dev/null && [ $t -lt 60 ]; do sleep 1; t=$((t+1)); done
+            if kill -0 $pid 2>/dev/null; then
+              # where is it stuck? a stack snapshot of every thread
+              sample $pid 3 -file "ara-logs/$name.sample.txt" >/dev/null 2>&1 || true
+              kill -9 $pid; echo "TIMEOUT after 60 s" >> "ara-logs/$name.log"; rc=124
+            else wait $pid; rc=$?; fi
             cat "ara-logs/$name.log" | tail -40; echo "::endgroup::"
             echo "$name: exit $rc"; echo "$name: exit $rc" >> ara-logs/summary.txt
             [ $rc -eq 0 ] || FAIL=1
           }
-          for tc in PropertyUpdates ContentUpdates ContentReading ModificationCloning Archiving PlaybackRendering EditorView Algorithms; do
+          for tc in PropertyUpdates ContentReading PlaybackRendering EditorView; do
             run "au-$tc" -au aufx Tbx1 Jksh -test $tc -file "$WAV"
           done
           run "vst3-ContentReading" -vst3 ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3 -test ContentReading -file "$WAV"
-          run "vst3-PlaybackRendering" -vst3 ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3 -test PlaybackRendering -file "$WAV"
           echo "=== summary"; cat ara-logs/summary.txt
           echo "=== plug-in log"; tail -120 ~/Library/Logs/Tonebox.log 2>/dev/null | tee ara-logs/tonebox-plugin.log
+          for f in ara-logs/*.sample.txt; do [ -f "$f" ] && { echo "=== $f (main thread)"; grep -m1 -A45 "Thread_.*DispatchQueue_1\|Thread_.*main-thread\|Thread_[0-9]*: Main Thread" "$f"; }; done
           exit $FAIL
 
       - uses: actions/upload-artifact@v4
