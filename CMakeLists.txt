@@ -38,11 +38,13 @@ if(TONEBOX_PLUGIN)
   endif()
   juce_add_plugin(Tonebox
     COMPANY_NAME "Jackysheitan"
+    COMPANY_WEBSITE "https://jackysheitan.tailbe95bb.ts.net/hub/tonebox/"  # ARA hosts require a non-empty information URL
     PRODUCT_NAME "Tonebox"
     PLUGIN_MANUFACTURER_CODE Jksh
     PLUGIN_CODE Tbx1
     FORMATS ${TONEBOX_FORMATS}
     IS_ARA_EFFECT TRUE
+    ARA_FACTORY_ID "com.Jackysheitan.Tonebox.arafactory"  # stable across versions, so saved projects keep their edits
     ARA_ANALYSIS_TYPES "kARAContentTypeNotes"
     ARA_TRANSFORMATION_FLAGS "kARAPlaybackTransformationTimestretch"
     NEEDS_MIDI_INPUT FALSE NEEDS_MIDI_OUTPUT FALSE IS_SYNTH FALSE
