@@ -32,8 +32,42 @@ jobs:
           auval -v aufx Tbx1 Jksh
           mkdir -p dist && cp -R "$AU" "$VST" dist/
           cp packaging/INSTALL.txt dist/
+          # tar keeps the executable bits (artifact zips lose them); this is what the install command downloads
+          tar -czf Tonebox-mac.tar.gz -C dist Tonebox.component Tonebox.vst3 INSTALL.txt
+          mv Tonebox-mac.tar.gz dist/
+          mkdir -p ~/Library/Audio/Plug-Ins/VST3 && cp -R "$VST" ~/Library/Audio/Plug-Ins/VST3/
 
       - uses: actions/upload-artifact@v4
         with:
           name: Tonebox-mac
           path: dist/
+
+      - name: Build Celemony's ARA test host (loads the plug-in the way an ARA host such as Logic does)
+        run: |
+          cd third_party/ARA_SDK
+          cmake -P install_vst3sdk.cmake
+          cmake -P install_CoreAudioUtilityClasses.cmake
+          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DARA_SETUP_DEBUGGING=OFF
+          cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -quiet
+
+      - name: ARA test host against Tonebox (AU like Logic, VST3 like Studio One/Cubase)
+        run: |
+          TH=$(find "$RUNNER_TEMP/ara" -name ARATestHost -type f -perm -u+x | head -1)
+          echo "test host: $TH"
+          rm -f ~/Library/Logs/Tonebox.log
+          set +e
+          "$TH" -au aufx Tbx1 Jksh -file "$PWD/examples/0-original.wav" > ara-au.log 2>&1; AU_RC=$?
+          "$TH" -vst3 ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3 -file "$PWD/examples/0-original.wav" > ara-vst3.log 2>&1; VST_RC=$?
+          set -e
+          cp ~/Library/Logs/Tonebox.log tonebox-plugin.log 2>/dev/null || echo "(no plug-in log)" > tonebox-plugin.log
+          echo "=== AU (exit $AU_RC)"; tail -60 ara-au.log
+          echo "=== VST3 (exit $VST_RC)"; tail -60 ara-vst3.log
+          echo "=== plug-in log"; tail -80 tonebox-plugin.log
+          mkdir -p ara-logs && cp ara-au.log ara-vst3.log tonebox-plugin.log ara-logs/
+          test $AU_RC -eq 0 -a $VST_RC -eq 0
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ara-test-logs
+          path: ara-logs/
