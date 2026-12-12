@@ -155,12 +155,14 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
       // A pitch that is a whole multiple of a note already found (octave, octave + fifth, ...) has all
       // its harmonics on top of that note's: what's left of them is usually that note's own timbre.
       // It only counts when it is clearly strong in its own right.
-      bool ghost = false;
+      // Where the overtones of two found notes meet (C4 x4 = F4 x3 = C6), they add up and look even
+      // stronger, so the bar is higher there.
+      int ghost = 0;
       for (double p : picked_hz) {
         double r = cands[best].f0 / p, m = std::round(r);
-        if (m >= 2 && std::fabs(r / m - 1) < 0.02) ghost = true;
+        if (m >= 2 && std::fabs(r / m - 1) < 0.02) ++ghost;
       }
-      if (ghost && bs < 0.5 * first) {  // not a note: clear its fundamental and look again
+      if (ghost && bs < (ghost >= 2 ? 0.8 : 0.5) * first) {  // not a note: clear its fundamental and look again
         const auto& r0 = cands[best].range[0];
         for (int k = std::max(1, r0.first - 1); k <= std::min(st.bins - 1, r0.second + 1); ++k) Y[size_t(k)] = 0;
         ++rejected; continue;
@@ -302,6 +304,20 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
     double iv = mi / ci - mj / cj;
     bool harmonic = std::fabs(iv - 12) < 0.5 || std::fabs(iv - 19.02) < 0.5 || std::fabs(iv - 24) < 0.5;
     if (harmonic && g.level_db < b.level_db - 14) drop[i] = true;
+  }
+  // a short note sitting where the overtones of two longer notes meet (C6 over C4 + F4: every one of
+  // its harmonics is theirs too) is those overtones adding up, unless it is about as loud as they are
+  for (size_t i = 0; i < notes.size(); ++i) {
+    const Note& g = notes[i]; const double gp = mean_pitch(g);
+    int parents = 0; double loudest = -1e9;
+    for (size_t j = 0; j < notes.size(); ++j) {
+      if (i == j || drop[j]) continue;
+      const Note& b = notes[j];
+      if (b.start > g.start + 2 || b.end < g.end - 2 || (b.end - b.start) < 2 * (g.end - g.start)) continue;
+      const double r = std::pow(2.0, (gp - mean_pitch(b)) / 12), m = std::round(r);
+      if (m >= 2 && m <= 8 && std::fabs(12 * std::log2(r / m)) < 0.6) { ++parents; loudest = std::max(loudest, b.level_db); }
+    }
+    if (parents >= 2 && g.level_db < loudest - 6) drop[i] = true;
   }
   std::vector<Note> out;
   for (size_t i = 0; i < notes.size(); ++i) if (!drop[i]) out.push_back(std::move(notes[i]));
