@@ -2,6 +2,7 @@
 // "Record first" mode for hosts without ARA (Ableton Live, or Logic as a normal effect).
 // Record: the plugin captures its input while the song plays, keyed to the song position.
 // Afterwards it plays the edited take back at the same song position (outside the take it passes audio through).
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>

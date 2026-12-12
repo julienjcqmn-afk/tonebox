@@ -1,10 +1,14 @@
 #include "Capture.h"
+#include <algorithm>
 #include <thread>
 
 namespace tonebox {
 
 void Capture::arm(double sampleRate, double maxSeconds) {
-  if (const auto m = mode_.load(); m == Mode::recording || m == Mode::armed) return;  // already armed/recording
+  // already armed/recording, or a finished take not collected yet (takeFinished() runs within 0.1 s)
+  if (mode_.load() != Mode::idle) return;
+  if (!(sampleRate >= 8000 && sampleRate <= 768000)) return;
+  maxSeconds = std::clamp(maxSeconds, 1.0, 3600.0);
   // the audio thread never touches buf_ while idle/armed/done, so it is safe to (re)allocate here
   sr_ = sampleRate;
   buf_.assign(size_t(std::max(1.0, sampleRate * maxSeconds)), 0.0f);
