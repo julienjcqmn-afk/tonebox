@@ -58,7 +58,16 @@ jobs:
         run: |
           TH=$(find "$RUNNER_TEMP/ara" -name ARATestHost -type f -perm -u+x | head -1)
           mkdir -p ara-logs; rm -f ~/Library/Logs/Tonebox.log
-          WAV="$PWD/examples/0-original.wav"; FAIL=0
+          # the SDK's WAV reader (ICST AudioFile::GotoChunk) loops forever at end of file when a WAV has no
+          # iXML chunk (fseek past EOF succeeds on macOS), so test with a copy that has an empty one
+          WAV="$RUNNER_TEMP/test-ixml.wav"; FAIL=0
+          python3 - "$PWD/examples/0-original.wav" "$WAV" <<'PY'
+          import struct, sys
+          d = bytearray(open(sys.argv[1], "rb").read())
+          d += b"iXML" + struct.pack("<I", 0)
+          d[4:8] = struct.pack("<I", len(d) - 8)
+          open(sys.argv[2], "wb").write(d)
+          PY
           # one test case at a time, 3 minutes each, output shown live: a hang shows up as "TIMEOUT" on that case
           run() {  # name, then the test host arguments
             local name=$1; shift
@@ -74,7 +83,7 @@ jobs:
             echo "$name: exit $rc"; echo "$name: exit $rc" >> ara-logs/summary.txt
             [ $rc -eq 0 ] || FAIL=1
           }
-          for tc in PropertyUpdates ContentReading PlaybackRendering EditorView; do
+          for tc in PropertyUpdates ContentUpdates ContentReading ModificationCloning Archiving PlaybackRendering EditorView Algorithms; do
             run "au-$tc" -au aufx Tbx1 Jksh -test $tc -file "$WAV"
           done
           run "vst3-ContentReading" -vst3 ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3 -test ContentReading -file "$WAV"
