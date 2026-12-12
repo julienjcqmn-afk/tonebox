@@ -5,6 +5,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "Editor.h"
 #include "Session.h"
+#include "Log.h"
 
 using namespace juce;
 
@@ -17,6 +18,9 @@ class ToneboxModification final : public ARAAudioModification, private ARAAudioS
       : ARAAudioModification(source, ref, clone) {
     if (clone) session.setEdits(static_cast<const ToneboxModification*>(clone)->session.edits());
     source->addListener(this);
+    tbLog("modification created for '" + String(source->getName() ? source->getName() : "?") + "': " + String(source->getSampleCount())
+          + " samples, " + String(source->getChannelCount()) + " ch, " + String(source->getSampleRate()) + " Hz, access "
+          + (source->isSampleAccessEnabled() ? "on" : "off"));
     if (source->isSampleAccessEnabled()) loadAudio();
   }
   ~ToneboxModification() override { getAudioSource()->removeListener(this); }
@@ -24,19 +28,32 @@ class ToneboxModification final : public ARAAudioModification, private ARAAudioS
   Session session;
 
  private:
-  void didEnableAudioSourceSamplesAccess(ARAAudioSource*, bool enable) override { if (enable) loadAudio(); }
+  void didEnableAudioSourceSamplesAccess(ARAAudioSource*, bool enable) override {
+    tbLog(String("sample access ") + (enable ? "enabled" : "disabled"));
+    if (enable && session.state() != Session::State::ready && session.state() != Session::State::analysing) loadAudio();
+  }
 
   void loadAudio() {
     auto* src = getAudioSource();
-    session.setAudioLoader([src] {
+    // The host reader is created here on the message thread (safest for all hosts) and deleted there too.
+    std::shared_ptr<ARAAudioSourceReader> reader(new ARAAudioSourceReader(src),
+        [](ARAAudioSourceReader* r) { MessageManager::callAsync([r] { delete r; }); });
+    session.setAudioLoader([src, reader] {
       // read the whole clip (non-realtime background thread), mix to mono
-      ARAAudioSourceReader reader(src);
       const auto len = int(src->getSampleCount()); const int ch = int(src->getChannelCount());
       if (ch < 1 || len < 1) throw std::runtime_error("empty audio source");
       AudioBuffer<float> buf(ch, len);
-      if (!reader.read(&buf, 0, len, 0, true, true)) throw std::runtime_error("could not read audio");
-      Audio a; a.sample_rate = int(src->getSampleRate()); a.samples.resize(size_t(len));
+      // hosts may briefly withhold samples (e.g. while still setting up): retry for up to ~10 s
+      bool ok = false;
+      for (int attempt = 0; attempt < 40 && !ok; ++attempt) {
+        if (attempt) Thread::sleep(250);
+        ok = reader->isValid() && reader->read(&buf, 0, len, 0, true, true);
+        if (!ok && (attempt == 0 || attempt % 8 == 7)) tbLog("read attempt " + String(attempt + 1) + " failed (reader valid: " + (reader->isValid() ? "yes" : "no") + ")");
+      }
+      if (!ok) throw std::runtime_error("could not read audio from the host");
+      Audio a; a.sample_rate = int(std::lround(src->getSampleRate())); a.samples.resize(size_t(len));
       for (int i = 0; i < len; ++i) { double s = 0; for (int c = 0; c < ch; ++c) s += buf.getSample(c, i); a.samples[size_t(i)] = s / ch; }
+      tbLog("read ok: " + String(len) + " samples");
       return a;
     });
   }
@@ -156,7 +173,9 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
     if (auto* view = getARAEditorView()) {
       view->addListener(this);
       onNewSelection(view->getViewSelection());  // what's selected when the window opens
+      if (!region) showFirstRegionInDocument(*view);
     }
+    tbLog(String("editor opened, ARA view: ") + (isARAEditorView() ? "yes" : "no") + ", region shown: " + (region ? "yes" : "no"));
     setResizable(true, false); setResizeLimits(700, 400, 4000, 2400);
     setSize(1100, 620); startTimerHz(30);
   }
@@ -174,10 +193,20 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
   void resized() override { if (editor) editor->setBounds(getLocalBounds()); }
 
  private:
+  // nothing selected yet: show the first Tonebox region of the project rather than an empty window
+  void showFirstRegionInDocument(ARAEditorView& view) {
+    auto* doc = view.getDocumentController()->getDocument<ARADocument>();
+    if (!doc) return;
+    for (auto* seq : doc->getRegionSequences<ARARegionSequence>())
+      for (auto* r : seq->getPlaybackRegions<ARAPlaybackRegion>()) { showRegion(r); return; }
+  }
   void onNewSelection(const ARAViewSelection& sel) override {
     const auto& regions = sel.getPlaybackRegions<ARAPlaybackRegion>();
+    tbLog("selection: " + String(int(regions.size())) + " region(s)");
     if (regions.empty()) return;  // keep showing the last clip
-    auto* newRegion = regions.front();
+    showRegion(regions.front());
+  }
+  void showRegion(ARAPlaybackRegion* newRegion) {
     auto* mod = newRegion->getAudioModification<ToneboxModification>();
     if (newRegion == region) return;
     detach();

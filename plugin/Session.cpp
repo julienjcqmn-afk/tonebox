@@ -1,4 +1,5 @@
 #include "Session.h"
+#include "Log.h"
 
 namespace tonebox {
 
@@ -43,7 +44,9 @@ void Session::run() {
     { std::lock_guard<std::mutex> l(mutex_);
       if (audioWanted_) { audio = std::move(pendingAudio_); loader = std::move(pendingLoader_); pendingLoader_ = nullptr; audioWanted_ = false; newAudio = true; } }
     if (newAudio && loader) {
-      try { audio = loader(); } catch (...) { state_ = State::failed; notifyChange(); continue; }
+      try { audio = loader(); }
+      catch (const std::exception& e) { tbLog(juce::String("load failed: ") + e.what()); state_ = State::failed; notifyChange(); continue; }
+      catch (...) { tbLog("load failed (unknown)"); state_ = State::failed; notifyChange(); continue; }
     }
     if (newAudio) {
       // play the original right away while the analysis runs
@@ -54,7 +57,9 @@ void Session::run() {
         { std::lock_guard<std::mutex> l(mutex_); analysis_ = an; notes_ = std::move(ns); }
         std::atomic_store(&rendered_, std::shared_ptr<const Audio>(std::make_shared<Audio>(an->source)));
         state_ = State::ready; renderWanted_ = true;
-      } catch (...) { state_ = State::failed; }
+        tbLog("analysis ok: " + juce::String(audio.samples.size()) + " samples @ " + juce::String(audio.sample_rate) + " Hz, " + juce::String(int(notes_.size())) + " notes");
+      } catch (const std::exception& e) { tbLog(juce::String("analysis failed: ") + e.what()); state_ = State::failed; }
+      catch (...) { tbLog("analysis failed (unknown)"); state_ = State::failed; }
       notifyChange();
     }
     if (renderWanted_.exchange(false) && state_ == State::ready) {
