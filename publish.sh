@@ -13,7 +13,7 @@ TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 "$GH" run download "$RUN" -R "$REPO" -n Tonebox-mac -D "$TMP"
 T="$TMP/Tonebox-mac.tar.gz"
 [ -f "$T" ] || { echo "build $VERSION has no Tonebox-mac.tar.gz" >&2; exit 1; }
-tar -tzf "$T" | grep -q "^Tonebox.component/Contents/MacOS/Tonebox$" || { echo "archive looks wrong" >&2; exit 1; }
+tar -tzf "$T" | grep "^Tonebox.component/Contents/MacOS/Tonebox$" >/dev/null || { echo "archive looks wrong" >&2; exit 1; }
 cp "$T" "$OUT/Tonebox-mac.tar.gz.new"
 (cd "$OUT" && sha256sum Tonebox-mac.tar.gz.new | sed 's/\.new$//' > Tonebox-mac.tar.gz.sha256.new)
 mv "$OUT/Tonebox-mac.tar.gz.new" "$OUT/Tonebox-mac.tar.gz"
