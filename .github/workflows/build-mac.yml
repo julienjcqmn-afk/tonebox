@@ -51,7 +51,7 @@ jobs:
           SDK="$(dirname "$(xcrun --sdk macosx --show-sdk-path)")/MacOSX$(xcrun --sdk macosx --show-sdk-version).sdk"
           ls -d "$SDK"
           cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DARA_SETUP_DEBUGGING=OFF -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-          cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -quiet
+          cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -quiet CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO
 
       - name: ARA test host against Tonebox (AU like Logic, VST3 like Studio One/Cubase)
         run: |
