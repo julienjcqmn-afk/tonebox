@@ -25,7 +25,16 @@ std::vector<Note> Session::notes() const { std::lock_guard<std::mutex> l(mutex_)
 Edits Session::edits() const { std::lock_guard<std::mutex> l(mutex_); return edits_; }
 
 void Session::setEdits(const Edits& e) {
-  { std::lock_guard<std::mutex> l(mutex_); edits_ = e; }
+  bool reanalyse = false;
+  { std::lock_guard<std::mutex> l(mutex_);
+    // Re-analyse only if the result would differ: e.g. "automatic" already chose chords and the
+    // user (or a restored project) now says chords: same notes, the edits stay valid.
+    const bool same = e.analysis_mode == analysedMode_ || (e.analysis_mode != Mode::automatic && analysis_ && analysis_->mode == e.analysis_mode);
+    reanalyse = !same && !audio_.samples.empty();
+    edits_ = e;
+    if (same) analysedMode_ = e.analysis_mode;
+    if (reanalyse) { pendingAudio_ = audio_; pendingLoader_ = nullptr; audioWanted_ = true; } }
+  if (reanalyse) state_ = State::analysing;
   renderWanted_ = true; wake_.signal();
 }
 void Session::setEditsFromJson(const juce::String& json) { setEdits(editsFromJson(json)); }
@@ -52,12 +61,18 @@ void Session::run() {
       // play the original right away while the analysis runs
       std::atomic_store(&rendered_, std::shared_ptr<const Audio>(std::make_shared<Audio>(audio)));
       try {
-        auto an = std::make_shared<Analysis>(analyze(audio));
+        AnalyzeOptions opt; { std::lock_guard<std::mutex> l(mutex_); opt.mode = edits_.analysis_mode; }
+        auto an = std::make_shared<Analysis>(analyze(audio, opt));
         auto ns = detect_notes(*an);
-        { std::lock_guard<std::mutex> l(mutex_); analysis_ = an; notes_ = std::move(ns); }
+        { std::lock_guard<std::mutex> l(mutex_);
+          // other kind of analysis (voice <-> chords): other notes, so the old note edits don't apply
+          if (analysis_ && analysis_->mode != an->mode) edits_.notes.clear();
+          analysis_ = an; notes_ = std::move(ns); audio_ = audio; analysedMode_ = opt.mode; }
         std::atomic_store(&rendered_, std::shared_ptr<const Audio>(std::make_shared<Audio>(an->source)));
         state_ = State::ready; renderWanted_ = true;
-        tbLog("analysis ok: " + juce::String(audio.samples.size()) + " samples @ " + juce::String(audio.sample_rate) + " Hz, " + juce::String(int(notes_.size())) + " notes");
+        tbLog("analysis ok: " + juce::String(audio.samples.size()) + " samples @ " + juce::String(audio.sample_rate) + " Hz, "
+              + juce::String(audio.channel_count()) + " ch, " + juce::String(int(notes_.size())) + " notes, mode " + mode_name(an->mode)
+              + " (polyphony " + juce::String(an->polyphony, 2) + ")");
       } catch (const std::exception& e) { tbLog(juce::String("analysis failed: ") + e.what()); state_ = State::failed; }
       catch (...) { tbLog("analysis failed (unknown)"); state_ = State::failed; }
       notifyChange();
@@ -77,6 +92,7 @@ void Session::run() {
 juce::String editsToJson(const Edits& e) {
   auto* root = new juce::DynamicObject(); juce::Array<juce::var> list;
   root->setProperty("transition_ms", e.transition_ms);
+  root->setProperty("mode", juce::String(mode_name(e.analysis_mode)));
   for (auto& [id, n] : e.notes) {
     if (n.is_identity()) continue;
     auto* o = new juce::DynamicObject();
@@ -92,7 +108,8 @@ juce::String editsToJson(const Edits& e) {
 Edits editsFromJson(const juce::String& json) {
   Edits e; auto v = juce::JSON::parse(json);
   if (!v.isObject()) return e;
-  e.transition_ms = double(v.getProperty("transition_ms", 40.0));
+  e.transition_ms = juce::jlimit(5.0, 500.0, double(v.getProperty("transition_ms", 60.0)));
+  e.analysis_mode = mode_from_name(v.getProperty("mode", "automatic").toString().toStdString());
   if (auto* list = v.getProperty("notes", {}).getArray())
     for (auto& n : *list) {
       NoteEdit ne;

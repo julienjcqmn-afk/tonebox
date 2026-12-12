@@ -11,4 +11,17 @@
   Session, playback renderer plays session.rendered(), edits saved in the ARA archive as JSON). Linux builds VST3 only;
   Mac AU+VST3 via .github/workflows/build-mac.yml (runs engine tests + auval). tools/snapshot renders an editor PNG
   (run under xvfb-run in the tonebox-dev container). gh CLI installed at ~/bin/gh; user still has to log in (gh auth login).
-- Known gaps: host sample rate must equal the clip's (no resampling yet); stereo clips are mixed to mono; no undo yet.
+- Engine v2 (2026-12-12, user asked: chords, missing vocal notes, stereo, more natural): WORLD is now only used for
+  Harvest pitch tracking (run in parallel 10 s pieces). Two modes, chosen automatically (polyphony > 0.3) or via the
+  editor's "Detect" menu (saved in the edits JSON as "mode"):
+  - voice: notes cut by an optimal piecewise-flat fit of the pitch (dynamic programming) + loudness re-attack split +
+    note loudness gate; rendering = TD-PSOLA around pitch marks (untouched resynthesis ~79 dB SNR vs -0.5 dB for the
+    old WORLD resynthesis). Defaults in detail::VoiceParams, tuned with tools/tune_voice on the vocadito dataset
+    (CC BY 4.0, zenodo 5578807; not in the repo): found 87% of sung notes (old 85%), 70% of shown notes real (old 69%).
+  - chords: iterative spectral estimate-and-subtract note finding (whitened spectrum, harmonic following for stretched
+    strings, lower-pitch preference, ghost/flicker filters, piece joining); rendering lifts an edited note's harmonic
+    share out of each STFT frame and puts it back shifted with phase-locked running phases. No timing/formant edits.
+  - Stereo: analysis on the mono mix, edits applied to every channel alike; ARA reads/plays all channels.
+  - Moved notes are straightened (drift 0) unless the user set drift (user decision); attack/release keep their wander.
+- Known gaps: host sample rate must equal the clip's (no resampling yet); no undo yet; record-first (non-ARA) capture
+  is still mono.

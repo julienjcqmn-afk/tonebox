@@ -1,10 +1,8 @@
-// Rendering: applies note edits on the WORLD parameters and resynthesizes.
-// Untouched regions keep the original samples (bit-exact), edited regions are crossfaded in.
+// Rendering. Untouched regions keep the original samples (bit-exact), edited regions are crossfaded in.
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include "tonebox.h"
-#include "world/synthesis.h"
 
 namespace tonebox {
 
@@ -41,8 +39,10 @@ TimeMap build_time_map(const std::vector<Note>& notes, const Edits& e, int frame
   return m;
 }
 
+}  // namespace
+
 // Raised-cosine fade weight: 0 outside [s, e), ramps over `ramp` frames at each edge.
-double edge_weight(double f, double s, double e, double ramp) {
+double detail::edge_weight(double f, double s, double e, double ramp) {
   if (f < s - ramp || f >= e + ramp) return 0;
   double w = 1;
   if (f < s + ramp) w = std::min(w, (f - (s - ramp)) / (2 * ramp));
@@ -51,91 +51,111 @@ double edge_weight(double f, double s, double e, double ramp) {
   return 0.5 - 0.5 * std::cos(M_PI * w);
 }
 
-}  // namespace
-
 Audio render(const Analysis& a, const std::vector<Note>& notes, const Edits& edits) {
-  const int N = int(a.frames()), bins = a.fft_size / 2 + 1, fs = a.sample_rate;
-  const double fsec = a.frame_seconds(), ramp = std::max(1.0, edits.transition_ms / 1000.0 / fsec / 2);
+  bool any = false;
+  for (auto& [id, ne] : edits.notes) if (!ne.is_identity()) any = true;
+  if (!any || a.frames() == 0 || notes.empty()) return a.source;  // nothing (editable) to change
+  return a.mode == Mode::chords ? detail::render_chords(a, notes, edits) : detail::render_voice(a, notes, edits);
+}
 
-  bool any = false, timing = false;
-  for (auto& [id, ne] : edits.notes) {
-    if (!ne.is_identity()) any = true;
-    if (ne.time_shift != 0 || ne.stretch != 1) timing = true;
-  }
-  if (!any || N == 0 || notes.empty()) return a.source;  // nothing (editable) to change
+// Voice: TD-PSOLA. Grains of two periods, cut around the analysis pitch marks, are laid down again
+// one *new* period apart (higher pitch = closer together). Each grain keeps the voice's own
+// waveform, so the timbre, breath and attack stay natural. Unvoiced parts are copied as they are.
+// Formant shifts squeeze or stretch the grains themselves; timing edits repeat or skip grains.
+Audio detail::render_voice(const Analysis& a, const std::vector<Note>& notes, const Edits& edits) {
+  const int N = int(a.frames()), fs = a.sample_rate, nch = a.source.channel_count();
+  const double fsec = a.frame_seconds(), spf = fsec * fs, ramp = std::max(1.0, edits.transition_ms / 1000.0 / fsec / 2);
+  const long len = long(a.source.samples.size());
+  const auto& marks = a.marks;
+  if (marks.size() < 3) return a.source;
 
-  // Per input frame: pitch delta (semitones), formant (semitones), gain (dB), and "edited" weight.
-  std::vector<double> dpitch(N, 0), dform(N, 0), dgain(N, 0), touched(N, 0);
+  bool timing = false;
+  for (auto& [id, ne] : edits.notes) if (ne.time_shift != 0 || ne.stretch != 1) timing = true;
+
+  // Per input frame: pitch change (semitones), formant (semitones), gain (dB), and how "edited" it is.
+  std::vector<double> dpitch(static_cast<size_t>(N), 0), dform(size_t(N), 0), dgain(size_t(N), 0), touched(size_t(N), 0);
   for (const Note& n : notes) {
     auto it = edits.notes.find(n.id);
     if (it == edits.notes.end() || it->second.is_identity()) continue;
     const NoteEdit& e = it->second;
     PitchParts p = split_pitch(a, n);
+    // straightening leaves the note's natural attack (first 50 ms) and release (last 30 ms) alone
+    const double att = 0.05 / fsec, rel = 0.03 / fsec;
     for (int f = std::max(0, int(n.start - ramp)); f < std::min(N, int(n.end + ramp)); ++f) {
       double w = edge_weight(f, n.start, n.end, ramp);
       if (w <= 0) continue;
       double inner = 0;
       if (f >= n.start && f < n.end) {
-        int k = f - n.start;
-        inner = (e.drift - 1) * p.drift[k] + (e.vibrato - 1) * p.vibrato[k];
+        size_t k = size_t(f - n.start);
+        double shape = std::clamp(std::min((f - n.start) / att, (n.end - 1 - f) / rel), 0.0, 1.0);
+        shape = 0.5 - 0.5 * std::cos(M_PI * shape);
+        inner = (e.drift - 1) * p.drift[k] * shape + (e.vibrato - 1) * p.vibrato[k];
       }
-      dpitch[f] += w * (e.pitch_shift + inner);
-      dform[f] += w * e.formant;
-      dgain[f] += w * e.gain_db;
-      touched[f] = std::max(touched[f], w);
+      dpitch[size_t(f)] += w * (e.pitch_shift + inner);
+      dform[size_t(f)] += w * e.formant;
+      dgain[size_t(f)] += w * e.gain_db;
+      touched[size_t(f)] = std::max(touched[size_t(f)], w);
     }
   }
+  auto at = [&](const std::vector<double>& v, double fr) {
+    fr = std::clamp(fr, 0.0, double(N - 1)); int i0 = int(fr), i1 = std::min(N - 1, i0 + 1);
+    return v[size_t(i0)] + (v[size_t(i1)] - v[size_t(i0)]) * (fr - i0);
+  };
+  auto voiced = [&](double fr) {
+    int i = std::clamp(int(std::lround(fr)), 0, N - 1);
+    return i < int(a.f0.size()) && a.f0[size_t(i)] > 0;
+  };
 
-  // Output frames: map back to input positions, interpolate parameters, apply edits.
   TimeMap tm = build_time_map(notes, edits, N, fsec);
-  const int M = timing ? std::max(1, int(std::lround(tm.out.back()))) : N;
-  std::vector<double> f0(M, 0);
-  std::vector<std::vector<double>> sp(M, std::vector<double>(bins)), ap(M, std::vector<double>(bins));
-  std::vector<double> tw(M, 0);
-  std::vector<double> warped(bins);
-  for (int j = 0; j < M; ++j) {
-    double p = timing ? std::clamp(tm.to_input(j), 0.0, double(N - 1)) : j;
-    int i0 = int(p), i1 = std::min(N - 1, i0 + 1); double fr = p - i0;
-    double dp = dpitch[i0] * (1 - fr) + dpitch[i1] * fr, dfm = dform[i0] * (1 - fr) + dform[i1] * fr;
-    double dg = dgain[i0] * (1 - fr) + dgain[i1] * fr;
-    if (!a.level_fix_db.empty()) dg += a.level_fix_db[i0] * (1 - fr) + a.level_fix_db[i1] * fr;
-    tw[j] = timing ? 1.0 : touched[i0] * (1 - fr) + touched[i1] * fr;
-    // pitch: interpolate in semitones between voiced frames; keep voiced/unvoiced of the nearer frame
-    int near = fr < 0.5 ? i0 : i1;
-    if (a.f0[near] > 0) {
-      double m0 = a.f0[i0] > 0 ? hz_to_midi(a.f0[i0]) : hz_to_midi(a.f0[near]);
-      double m1 = a.f0[i1] > 0 ? hz_to_midi(a.f0[i1]) : hz_to_midi(a.f0[near]);
-      f0[j] = midi_to_hz(m0 * (1 - fr) + m1 * fr + dp);
-    }
-    for (int b = 0; b < bins; ++b) {
-      sp[j][b] = a.spectrum[i0][b] * (1 - fr) + a.spectrum[i1][b] * fr;
-      ap[j][b] = a.aperiodic[i0][b] * (1 - fr) + a.aperiodic[i1][b] * fr;
-    }
-    if (dfm != 0) {  // formant shift: stretch the envelope along frequency
-      double r = std::pow(2.0, dfm / 12.0);
-      for (int b = 0; b < bins; ++b) {
-        double src = b / r; int s0 = int(src);
-        warped[b] = s0 + 1 < bins ? sp[j][s0] * (1 - (src - s0)) + sp[j][s0 + 1] * (src - s0) : sp[j][bins - 1] * 1e-3;
+  const long out_len = timing ? std::max(1L, long(std::lround(tm.out.back() * spf))) : len;
+  std::vector<std::vector<double>> y(static_cast<size_t>(nch), std::vector<double>(size_t(out_len), 0.0));
+
+  // synthesis marks: start where the first analysis mark is, then step one (new) period at a time
+  double t_out = marks[0];
+  size_t k = 0;
+  const double min_half = fs / 1200.0, max_half = fs * 0.025;
+  while (t_out < out_len) {
+    const double fr_out = t_out / spf;
+    const double t_in = timing ? tm.to_input(fr_out) * spf : t_out;
+    const double fr = t_in / spf;
+    // nearest analysis mark to t_in (marks are sorted; walk from the last one)
+    while (k + 1 < marks.size() && marks[k + 1] <= t_in) ++k;
+    size_t m = (k + 1 < marks.size() && marks[k + 1] - t_in < t_in - marks[k]) ? k + 1 : k;
+    m = std::clamp<size_t>(m, 1, marks.size() - 2);
+    const double left = std::clamp(marks[m] - marks[m - 1], min_half, max_half);
+    const double right = std::clamp(marks[m + 1] - marks[m], min_half, max_half);
+    const bool v = voiced(fr);
+    const double r = v ? std::pow(2.0, at(dpitch, fr) / 12) : 1.0;  // pitch ratio
+    const double q = std::pow(2.0, at(dform, fr) / 12);             // formant ratio
+    const double g = std::pow(10.0, at(dgain, fr) / 20) * (v ? q / r : 1.0);  // keep the level
+    // grain: input [mark - left, mark + right], read q times faster (formant), Hann on each side
+    const long o0 = long(std::ceil(t_out - left / q)), o1 = long(std::floor(t_out + right / q));
+    for (long o = std::max(0L, o0); o <= std::min(out_len - 1, o1); ++o) {
+      const double u = (o - t_out) * q;  // offset in the input
+      const double w = u < 0 ? 0.5 + 0.5 * std::cos(M_PI * u / left) : 0.5 + 0.5 * std::cos(M_PI * u / right);
+      const double src = marks[m] + u; const long s0 = long(std::floor(src));
+      if (s0 < 0 || s0 + 1 >= len) continue;
+      const double fr2 = src - s0;
+      for (int c = 0; c < nch; ++c) {
+        const auto& x = a.source.channel(c);
+        y[size_t(c)][size_t(o)] += g * w * (x[size_t(s0)] + (x[size_t(s0) + 1] - x[size_t(s0)]) * fr2);
       }
-      sp[j] = warped;
     }
-    if (dg != 0) { double g = std::pow(10.0, dg / 10.0); for (double& v : sp[j]) v *= g; }
+    t_out += right / r;  // next synthesis mark: one new period later
   }
 
-  std::vector<const double*> spp(M), app(M);
-  for (int j = 0; j < M; ++j) { spp[j] = sp[j].data(); app[j] = ap[j].data(); }
-  const int out_len = timing ? int(std::lround(M * fsec * fs)) : int(a.source.samples.size());
-  Audio out; out.sample_rate = fs; out.samples.assign(out_len, 0);
-  Synthesis(f0.data(), M, spp.data(), app.data(), a.fft_size, a.frame_period_ms, fs, out_len, out.samples.data());
-  if (timing) return out;  // timing edits: everything is resynthesized
+  Audio out; out.sample_rate = fs;
+  if (timing) { out.set_channels(std::move(y)); return out; }  // timing edits: everything is resynthesized
 
   // No timing edits: keep the original audio where nothing changed, crossfade into the edited parts.
-  const double spf = fsec * fs;
-  for (int s = 0; s < out_len; ++s) {
-    double fpos = s / spf; int i0 = std::min(N - 1, int(fpos)), i1 = std::min(N - 1, i0 + 1);
-    double w = tw[i0] + (tw[i1] - tw[i0]) * (fpos - i0);
-    out.samples[s] = w <= 0 ? a.source.samples[s] : w * out.samples[s] + (1 - w) * a.source.samples[s];
+  std::vector<std::vector<double>> chans(static_cast<size_t>(nch));
+  for (int c = 0; c < nch; ++c) chans[size_t(c)] = a.source.channel(c);
+  for (long s = 0; s < len; ++s) {
+    const double w = at(touched, s / spf);
+    if (w <= 0) continue;
+    for (int c = 0; c < nch; ++c) chans[size_t(c)][size_t(s)] = w * y[size_t(c)][size_t(s)] + (1 - w) * chans[size_t(c)][size_t(s)];
   }
+  out.set_channels(std::move(chans));
   return out;
 }
 
@@ -162,8 +182,8 @@ Edits tune_to_scale(const std::vector<Note>& notes, const std::string& key, cons
       double target = 12 * oct + root + s;
       if (std::fabs(target - n.pitch) < std::fabs(best - n.pitch)) best = target;
     }
-    NoteEdit ne; ne.pitch_shift = (best - n.pitch) * amount; ne.drift = drift;
-    if (std::fabs(ne.pitch_shift) > 1e-4 || drift != 1) e.notes[n.id] = ne;
+    NoteEdit ne; ne.pitch_shift = (best - n.pitch) * amount;
+    if (std::fabs(ne.pitch_shift) > 1e-4) { ne.drift = drift; e.notes[n.id] = ne; }
   }
   return e;
 }

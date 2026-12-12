@@ -1,15 +1,13 @@
-// Analysis with the WORLD vocoder (Harvest pitch, CheapTrick envelope, D4C aperiodicity)
-// and note detection on top of the pitch curve.
+// Analysis: mode choice, voice pitch (WORLD's Harvest tracker), pitch marks, and voice-note detection.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <atomic>
+#include <thread>
 #include <stdexcept>
 #include "tonebox.h"
-#include "world/cheaptrick.h"
-#include "world/d4c.h"
 #include "world/harvest.h"
-#include "world/synthesis.h"
 
 namespace tonebox {
 
@@ -23,62 +21,135 @@ std::string note_name(double midi) {
   return buf;
 }
 
+const char* mode_name(Mode m) { return m == Mode::chords ? "chords" : m == Mode::voice ? "voice" : "automatic"; }
+Mode mode_from_name(const std::string& s) { return s == "chords" ? Mode::chords : s == "voice" ? Mode::voice : Mode::automatic; }
+
+// Pitch marks: one position per period in voiced parts (at the same point of each cycle: the
+// waveform's peak), every 5 ms elsewhere. PSOLA cuts its grains around these.
+static std::vector<double> pitch_marks(const std::vector<double>& x, int fs, const std::vector<double>& f0, double fsec) {
+  std::vector<double> marks;
+  const long n = long(x.size()); if (n == 0) return marks;
+  auto f0_at = [&](double pos) {
+    double fr = pos / fs / fsec; long i = long(fr);
+    if (i < 0 || i + 1 >= long(f0.size())) return i >= 0 && i < long(f0.size()) ? f0[size_t(i)] : 0.0;
+    double a = f0[size_t(i)], b = f0[size_t(i + 1)];
+    if (a > 0 && b > 0) return a + (b - a) * (fr - double(i));
+    return fr - double(i) < 0.5 ? a : b;
+  };
+  const double unvoiced_step = fs * 0.005;
+  double p = 0; bool prev_voiced = false;
+  while (p < n) {
+    double f = f0_at(p);
+    if (f > 0) {
+      const double T = fs / f;
+      double guess = prev_voiced ? p : p;  // first voiced mark: find the peak in the coming period
+      long lo = long(guess - (prev_voiced ? 0.2 * T : 0)), hi = long(guess + (prev_voiced ? 0.2 * T : T));
+      lo = std::max(0L, lo); hi = std::min(n - 1, hi);
+      long best = lo; for (long k = lo; k <= hi; ++k) if (x[size_t(k)] > x[size_t(best)]) best = k;
+      double m = double(best);
+      if (!marks.empty() && m <= marks.back() + 0.5 * T) m = marks.back() + T;  // keep moving forward
+      marks.push_back(m); p = m + T; prev_voiced = true;
+    } else {
+      marks.push_back(p); p += unvoiced_step; prev_voiced = false;
+    }
+  }
+  return marks;
+}
+
+static void compute_energy(Analysis& a) {
+  const auto& x = a.source.samples; const int fs = a.sample_rate; const long n = long(x.size());
+  const int frames = int(std::ceil(double(n) / (fs * a.frame_seconds()))) + 1;
+  const int half = int(fs * a.frame_seconds());
+  a.energy_db.assign(size_t(frames), -120);
+  for (int i = 0; i < frames; ++i) {
+    long c = std::lround(i * a.frame_seconds() * fs); double s = 0; int cnt = 0;
+    for (long k = std::max(0L, c - half); k < std::min<long>(n, c + half); ++k, ++cnt) s += x[size_t(k)] * x[size_t(k)];
+    a.energy_db[size_t(i)] = cnt ? 10 * std::log10(s / cnt + 1e-12) : -120;
+  }
+}
+
 Analysis analyze(const Audio& audio, const AnalyzeOptions& opt) {
-  if (!(opt.frame_period_ms > 0) || audio.sample_rate < 8000) throw std::invalid_argument("bad analysis settings or sample rate");
+  if (audio.sample_rate < 8000) throw std::invalid_argument("bad sample rate");
   if (audio.samples.size() < size_t(audio.sample_rate / 10)) throw std::invalid_argument("audio too short to analyse (< 0.1 s)");
-  Analysis a; a.sample_rate = audio.sample_rate; a.frame_period_ms = opt.frame_period_ms; a.source = audio;
+  Analysis a; a.sample_rate = audio.sample_rate; a.source = audio;
+
+  // Chords first: its note finder also tells how often several notes sound at once.
+  if (opt.mode != Mode::voice) {
+    Analysis c; c.mode = Mode::chords; c.sample_rate = audio.sample_rate; c.source = audio;
+    c.frame_period_ms = 1000.0 * 512 / audio.sample_rate * (audio.sample_rate > 60000 ? 2 : 1);  // ~11.6 ms
+    compute_energy(c);
+    c.chord_notes = detail::detect_chord_notes(c);
+    // count how many notes sound per frame; a note at a whole multiple of another one's pitch
+    // (octave, octave + fifth...) is left out here: a single voice's harmonics can look like that
+    std::vector<int> count(c.frames() + 1, 0);
+    for (size_t i = 0; i < c.chord_notes.size(); ++i) {
+      const Note& n = c.chord_notes[i];
+      for (int f = n.start; f < n.end && f < int(count.size()); ++f) {
+        bool overtone = false;
+        for (size_t j = 0; j < c.chord_notes.size() && !overtone; ++j) {
+          const Note& o = c.chord_notes[j];
+          if (j == i || f < o.start || f >= o.end || o.pitch >= n.pitch) continue;
+          double r = midi_to_hz(n.pitch) / midi_to_hz(o.pitch), m = std::round(r);
+          overtone = m >= 2 && std::fabs(r / m - 1) < 0.02;
+        }
+        if (!overtone) ++count[size_t(f)];
+      }
+    }
+    long one = 0, many = 0; for (int k : count) { if (k >= 1) ++one; if (k >= 2) ++many; }
+    c.polyphony = one ? double(many) / double(one) : 0;
+    if (opt.mode == Mode::chords || c.polyphony > 0.3) return c;
+    a.polyphony = c.polyphony;
+  }
+
+  // Voice: Harvest pitch tracking at 5 ms.
+  a.mode = Mode::voice; a.frame_period_ms = 5.0;
   const int n = int(audio.samples.size()), fs = audio.sample_rate;
   HarvestOption ho; InitializeHarvestOption(&ho);
-  ho.f0_floor = opt.f0_floor; ho.f0_ceil = opt.f0_ceil; ho.frame_period = opt.frame_period_ms;
-  const int frames = GetSamplesForHarvest(fs, n, opt.frame_period_ms);
-  std::vector<double> t(frames); a.f0.assign(frames, 0);
-  Harvest(audio.samples.data(), n, fs, &ho, t.data(), a.f0.data());
-
-  CheapTrickOption co; InitializeCheapTrickOption(fs, &co); co.f0_floor = opt.f0_floor;
-  co.fft_size = GetFFTSizeForCheapTrick(fs, &co); a.fft_size = co.fft_size;
-  const int bins = a.fft_size / 2 + 1;
-  a.spectrum.assign(frames, std::vector<double>(bins)); a.aperiodic.assign(frames, std::vector<double>(bins));
-  std::vector<double*> sp(frames), ap(frames);
-  for (int i = 0; i < frames; ++i) { sp[i] = a.spectrum[i].data(); ap[i] = a.aperiodic[i].data(); }
-  CheapTrick(audio.samples.data(), n, fs, t.data(), a.f0.data(), frames, &co, sp.data());
-  D4COption dop; InitializeD4COption(&dop);
-  D4C(audio.samples.data(), n, fs, t.data(), a.f0.data(), frames, a.fft_size, &dop, ap.data());
-
-  // loudness per frame: RMS of the waveform around the frame centre
-  a.energy_db.assign(frames, -120);
-  const int half = int(fs * opt.frame_period_ms / 1000.0);
-  for (int i = 0; i < frames; ++i) {
-    long c = std::lround(t[i] * fs); double s = 0; int cnt = 0;
-    for (long k = std::max(0L, c - half); k < std::min<long>(n, c + half); ++k, ++cnt) s += audio.samples[k] * audio.samples[k];
-    a.energy_db[i] = cnt ? 10 * std::log10(s / cnt + 1e-12) : -120;
+  ho.f0_floor = opt.f0_floor; ho.f0_ceil = opt.f0_ceil; ho.frame_period = a.frame_period_ms;
+  const int frames = GetSamplesForHarvest(fs, n, a.frame_period_ms);
+  a.f0.assign(size_t(frames), 0);
+  // Harvest is slow (~0.4 s of work per second of audio), but each stretch of audio can be tracked
+  // on its own: cut it into pieces with 1 s of overlap, track them in parallel, keep each piece's middle.
+  {
+    const int piece_frames = int(10.0 / (a.frame_period_ms / 1000.0)), pad = int(1.0 / (a.frame_period_ms / 1000.0));
+    const int pieces = std::max(1, (frames + piece_frames - 1) / piece_frames);
+    const int threads = std::max(1, std::min<int>(pieces, int(std::thread::hardware_concurrency())));
+    std::atomic<int> next{0};
+    auto work = [&] {
+      for (int p; (p = next++) < pieces;) {
+        const int f0i = p * piece_frames, f1i = std::min(frames, f0i + piece_frames);
+        const int g0 = std::max(0, f0i - pad), g1 = std::min(frames, f1i + pad);
+        const long s0 = long(std::lround(g0 * a.frame_period_ms / 1000.0 * fs));
+        const long s1 = std::min<long>(n, long(std::lround(g1 * a.frame_period_ms / 1000.0 * fs)) + 1);
+        if (s1 - s0 < fs / 20) continue;
+        const int fr = GetSamplesForHarvest(fs, int(s1 - s0), a.frame_period_ms);
+        std::vector<double> t(static_cast<size_t>(fr)), f(static_cast<size_t>(fr));
+        Harvest(audio.samples.data() + s0, int(s1 - s0), fs, &ho, t.data(), f.data());
+        for (int k = f0i; k < f1i; ++k) { int local = k - g0; if (local >= 0 && local < fr) a.f0[size_t(k)] = f[size_t(local)]; }
+      }
+    };
+    std::vector<std::thread> pool; for (int i = 1; i < threads; ++i) pool.emplace_back(work);
+    work(); for (auto& th : pool) th.join();
   }
-  // The pitch tracker also "hears" pitch in near-silence (breaths, room noise, fade-outs).
-  // Frames far below the loudest part are treated as unvoiced.
+  compute_energy(a);
+  a.energy_db.resize(size_t(frames), -120);
+  // The tracker also "hears" pitch in near-silence (breath noise, room tone). Frames far below the
+  // loud parts are unvoiced. The level is judged against the loud parts *nearby* (2 s around), so a
+  // quiet line in a song with loud parts elsewhere is still found.
+  const double fsec = a.frame_seconds();
+  const int win = int(1.0 / fsec);
+  std::vector<double> local_peak(static_cast<size_t>(frames), -120);
+  { std::vector<double> e = a.energy_db;  // running max over +-1 s (two passes of a block max are plenty here)
+    for (int i = 0; i < frames; ++i) {
+      double m = -120; for (int k = std::max(0, i - win); k <= std::min(frames - 1, i + win); k += 4) m = std::max(m, e[size_t(k)]);
+      local_peak[size_t(i)] = m;
+    } }
   double peak = *std::max_element(a.energy_db.begin(), a.energy_db.end());
-  const double gate = std::max(peak - 35.0, -70.0);
-  for (int i = 0; i < frames; ++i) if (a.energy_db[i] < gate) a.f0[i] = 0;
-
-  // The vocoder's resynthesis is not exactly level-matched to the original (often ~1-2 dB off).
-  // Resynthesize once without edits and store a smooth per-frame correction, so edited notes
-  // come out at the original loudness and crossfades are seamless.
-  std::vector<double> y(n, 0);
-  std::vector<const double*> csp(frames), cap(frames);
-  for (int i = 0; i < frames; ++i) { csp[i] = sp[i]; cap[i] = ap[i]; }
-  Synthesis(a.f0.data(), frames, csp.data(), cap.data(), a.fft_size, opt.frame_period_ms, fs, n, y.data());
-  std::vector<double> fix(frames, 0);
   for (int i = 0; i < frames; ++i) {
-    long c = std::lround(t[i] * fs); double so = 0, sy = 0;
-    for (long k = std::max(0L, c - 2 * half); k < std::min<long>(n, c + 2 * half); ++k) {
-      so += audio.samples[k] * audio.samples[k]; sy += y[k] * y[k];
-    }
-    fix[i] = (a.energy_db[i] > gate && sy > 0 && so > 0) ? std::clamp(10 * std::log10(so / sy), -12.0, 12.0) : 0;
+    double gate = std::max({local_peak[size_t(i)] - 40.0, peak - 60.0, -75.0});
+    if (a.energy_db[size_t(i)] < gate) a.f0[size_t(i)] = 0;
   }
-  a.level_fix_db.assign(frames, 0);
-  for (int i = 0; i < frames; ++i) {  // smooth over ~50 ms
-    double s = 0; int cnt = 0;
-    for (int k = std::max(0, i - 5); k <= std::min(frames - 1, i + 5); ++k, ++cnt) s += fix[k];
-    a.level_fix_db[i] = s / cnt;
-  }
+  a.marks = pitch_marks(audio.samples, fs, a.f0, fsec);
   return a;
 }
 
@@ -89,14 +160,16 @@ static double median(std::vector<double> v) {
   return v[m];
 }
 
-static void fill_stats(const Analysis& a, Note& n) {
+void detail::fill_stats(const Analysis& a, Note& n) {
   std::vector<double> mid;
   int len = n.end - n.start, skip = int(len * 0.15);
-  for (int i = n.start + skip; i < n.end - skip; ++i) if (a.f0[i] > 0) mid.push_back(hz_to_midi(a.f0[i]));
-  if (mid.empty()) for (int i = n.start; i < n.end; ++i) if (a.f0[i] > 0) mid.push_back(hz_to_midi(a.f0[i]));
+  if (int(n.track.size()) != len) n.track.resize(size_t(std::max(0, len)), 0.0);
+  for (int i = skip; i < len - skip; ++i) if (n.track[size_t(i)] > 0) mid.push_back(n.track[size_t(i)]);
+  if (mid.empty()) for (double m : n.track) if (m > 0) mid.push_back(m);
   n.pitch = median(mid);
   PitchParts p = split_pitch(a, n);
   double sd = 0, sv = 0; int cnt = 0, crossings = 0;
+  n.drift = n.vibrato_depth = n.vibrato_rate = 0;
   for (size_t i = size_t(skip); i + size_t(skip) < p.drift.size(); ++i) {
     sd += p.drift[i] * p.drift[i]; sv += p.vibrato[i] * p.vibrato[i]; ++cnt;
     if (i > size_t(skip) && (p.vibrato[i - 1] < 0) != (p.vibrato[i] < 0)) ++crossings;
@@ -106,12 +179,16 @@ static void fill_stats(const Analysis& a, Note& n) {
     n.vibrato_depth = 2 * std::sqrt(2.0) * std::sqrt(sv / cnt);  // sine peak-to-peak from RMS
     n.vibrato_rate = crossings / 2.0 / (cnt * a.frame_seconds());
   }
+  double e = -120; for (int f = n.start; f < n.end && f < int(a.energy_db.size()); ++f) e = std::max(e, a.energy_db[size_t(f)]);
+  if (a.mode == Mode::voice) n.level_db = e;
 }
 
 PitchParts split_pitch(const Analysis& a, const Note& n) {
-  int len = n.end - n.start; PitchParts p; p.drift.assign(len, 0); p.vibrato.assign(len, 0);
+  int len = n.end - n.start; PitchParts p;
+  if (len <= 0) return p;
+  p.drift.assign(size_t(len), 0); p.vibrato.assign(size_t(len), 0);
   std::vector<double> dev(len, 0); std::vector<char> ok(len, 0);
-  for (int i = 0; i < len; ++i) if (a.f0[n.start + i] > 0) { dev[i] = hz_to_midi(a.f0[n.start + i]) - n.pitch; ok[i] = 1; }
+  for (int i = 0; i < len && i < int(n.track.size()); ++i) if (n.track[size_t(i)] > 0) { dev[size_t(i)] = n.track[size_t(i)] - n.pitch; ok[size_t(i)] = 1; }
   // fill unvoiced gaps by interpolation so the smoothing doesn't see jumps
   for (int i = 0, last = -1; i < len; ++i) if (ok[i]) {
     if (last < 0) for (int k = 0; k < i; ++k) dev[k] = dev[i];
@@ -132,8 +209,20 @@ PitchParts split_pitch(const Analysis& a, const Note& n) {
 }
 
 std::vector<Note> detect_notes(const Analysis& a) {
-  const int N = int(a.frames()); const double fsec = a.frame_seconds();
-  const int min_len = std::max(2, int(0.1 / fsec)), confirm = std::max(2, int(0.04 / fsec));
+  return a.mode == Mode::chords ? a.chord_notes.empty() ? detail::detect_chord_notes(a) : a.chord_notes
+                                : detail::detect_voice_notes(a);
+}
+
+detail::VoiceParams detail::voice_params;
+
+// Voice notes: cut the pitch curve into notes at pitch changes and at new attacks.
+std::vector<Note> detail::detect_voice_notes(const Analysis& a) {
+  const VoiceParams& P = voice_params;
+  const int N = int(a.f0.size()); const double fsec = a.frame_seconds();
+  // short notes count (fast runs, rap/ad-libs): 60 ms is enough to be a note; a change of pitch
+  // must hold 30 ms to start a new one
+  const int min_len = std::max(2, int(P.min_note_s / fsec)), confirm = std::max(2, int(P.confirm_s / fsec));
+  const int bridge = std::max(0, int(std::lround(P.bridge_s / fsec)));
   std::vector<double> midi(N, 0);
   for (int i = 0; i < N; ++i) if (a.f0[i] > 0) midi[i] = hz_to_midi(a.f0[i]);
   // smoothed pitch (median over ~45 ms of voiced frames)
@@ -147,11 +236,53 @@ std::vector<Note> detect_notes(const Analysis& a) {
   int i = 0;
   while (i < N) {
     if (a.f0[i] <= 0) { ++i; continue; }
-    int run_end = i;  // voiced run, bridging unvoiced gaps up to 15 ms
+    int run_end = i;  // voiced run, bridging unvoiced gaps up to 25 ms
     while (run_end < N) {
       if (a.f0[run_end] > 0) { ++run_end; continue; }
-      int g = run_end; while (g < N && a.f0[g] <= 0 && g - run_end <= 3) ++g;
-      if (g < N && a.f0[g] > 0 && g - run_end <= 3) run_end = g; else break;
+      int g = run_end; while (g < N && a.f0[g] <= 0 && g - run_end <= bridge) ++g;
+      if (g < N && a.f0[g] > 0 && g - run_end <= bridge) run_end = g; else break;
+    }
+    if (P.algo == 1) {
+      // Optimal fit of flat pieces to the (smoothed) pitch: minimise the squared distance of each
+      // frame to its piece's mean, plus a penalty per piece. Glides get cut at their middle.
+      std::vector<int> vf; std::vector<double> y;
+      for (int k = i; k < run_end; ++k) if (a.f0[k] > 0) { vf.push_back(k); y.push_back(sm[k]); }
+      const int m = int(y.size()), Lmin = std::max(2, int(std::lround(P.min_piece_s / fsec)));
+      std::vector<double> s1(size_t(m) + 1, 0), s2(size_t(m) + 1, 0);
+      for (int q = 0; q < m; ++q) { s1[size_t(q) + 1] = s1[size_t(q)] + y[size_t(q)]; s2[size_t(q) + 1] = s2[size_t(q)] + y[size_t(q)] * y[size_t(q)]; }
+      auto cost = [&](int p0, int p1) { double n = p1 - p0, a1 = s1[size_t(p1)] - s1[size_t(p0)]; return s2[size_t(p1)] - s2[size_t(p0)] - a1 * a1 / n; };
+      std::vector<double> best(size_t(m) + 1, 1e300); std::vector<int> from(size_t(m) + 1, 0); best[0] = 0;
+      for (int q = 1; q <= m; ++q) {
+        int lo = std::max(0, q - 4000);  // pieces up to 20 s
+        for (int p0 = lo; p0 <= q - std::min(Lmin, q); ++p0) {
+          if (p0 > 0 && p0 < Lmin) continue;
+          double c = best[size_t(p0)] + cost(p0, q) + P.penalty;
+          if (c < best[size_t(q)]) { best[size_t(q)] = c; from[size_t(q)] = p0; }
+        }
+      }
+      std::vector<int> cuts; for (int q = m; q > 0; q = from[size_t(q)]) cuts.push_back(q);
+      std::reverse(cuts.begin(), cuts.end());
+      int prev = i;
+      for (int q : cuts) {
+        int endf = q >= m ? run_end : vf[size_t(q)];
+        if (endf <= prev) continue;
+        // same pitch, new attack ("la-la-la" on one note): split at a loudness dip followed by a rise
+        int p0 = prev;
+        if (P.attack_db > 0)
+          for (int k = prev + min_len; k < endf - min_len / 2; ++k) {
+            if (k < 8 || k - p0 < std::max(min_len, 7)) continue;
+            double dip = *std::min_element(a.energy_db.begin() + k - 6, a.energy_db.begin() + k);
+            double before = *std::max_element(a.energy_db.begin() + std::max(p0, k - 20), a.energy_db.begin() + k - 6);
+            if (before - dip > P.attack_db && a.energy_db[size_t(k)] - dip > P.attack_db) {
+              int at = int(std::min_element(a.energy_db.begin() + k - 6, a.energy_db.begin() + k) - a.energy_db.begin());
+              if (at - p0 >= min_len) { segs.push_back({p0, at}); p0 = at; }
+            }
+          }
+        segs.push_back({p0, endf});
+        prev = endf;
+      }
+      i = run_end;
+      continue;
     }
     // split the run at pitch changes and at new attacks
     int seg_start = i;
@@ -160,20 +291,20 @@ std::vector<Note> detect_notes(const Analysis& a) {
       if (a.f0[k] <= 0) continue;
       double r = ref.empty() ? sm[k] : median(std::vector<double>(ref.end() - std::min<size_t>(ref.size(), 40), ref.end()));
       bool split = false; int at = k;
-      if (!ref.empty() && std::fabs(sm[k] - r) > 0.75 && k + confirm < run_end) {
+      if (!ref.empty() && std::fabs(sm[k] - r) > P.split_st && k + confirm < run_end) {
         bool held = true; double target = sm[k + confirm];
-        for (int q = k; q <= k + confirm; ++q) if (a.f0[q] > 0 && std::fabs(sm[q] - r) <= 0.75) { held = false; break; }
-        if (held && std::fabs(target - r) > 0.75) {
+        for (int q = k; q <= k + confirm; ++q) if (a.f0[q] > 0 && std::fabs(sm[q] - r) <= P.split_st) { held = false; break; }
+        if (held && std::fabs(target - r) > P.split_st) {
           // split where the glide crosses halfway between the old and the new pitch
           double halfway = (r + target) / 2; at = k;
           for (int q = k; q <= k + confirm; ++q) if (a.f0[q] > 0 && (sm[q] - halfway) * (r - halfway) <= 0) { at = q; break; }
           split = true;
         }
       }
-      if (!split && k - seg_start > min_len && k >= 8) {  // same pitch, new attack: dip then rise in loudness
+      if (!split && k - seg_start > std::max(min_len, 7) && k >= 8) {  // same pitch, new attack: dip then rise in loudness
         double dip = *std::min_element(a.energy_db.begin() + k - 6, a.energy_db.begin() + k);
         double before = *std::max_element(a.energy_db.begin() + std::max(seg_start, k - 20), a.energy_db.begin() + k - 6);
-        if (before - dip > 6 && a.energy_db[k] - dip > 6) {
+        if (before - dip > P.attack_db && a.energy_db[k] - dip > P.attack_db) {
           at = int(std::min_element(a.energy_db.begin() + k - 6, a.energy_db.begin() + k) - a.energy_db.begin());
           split = true;
         }
@@ -185,27 +316,55 @@ std::vector<Note> detect_notes(const Analysis& a) {
     i = run_end;
   }
   // merge segments that are too short into the closest neighbour (in pitch)
+  auto make = [&](int s0, int s1) {
+    Note n; n.start = s0; n.end = s1; n.track.assign(size_t(s1 - s0), 0.0);
+    for (int f = s0; f < s1; ++f) if (a.f0[size_t(f)] > 0) n.track[size_t(f - s0)] = midi[size_t(f)];
+    fill_stats(a, n); return n;
+  };
   std::vector<Note> notes;
-  for (auto& s : segs) { Note n; n.start = s.first; n.end = s.second; fill_stats(a, n); notes.push_back(n); }
+  for (auto& s : segs) notes.push_back(make(s.first, s.second));
   for (bool changed = true; changed;) {
     changed = false;
     for (size_t k = 0; k < notes.size(); ++k) {
-      if (notes[k].end - notes[k].start >= min_len) continue;
+      if (notes[k].id == -1) continue;
+      // a "note" that is really a slide (pitch keeps moving by over a semitone, short) is no note
+      bool glide = false;
+      { const auto& t = notes[k].track; std::vector<double> v; for (double m : t) if (m > 0) v.push_back(m);
+        if (P.glide_rule && v.size() >= 4 && (notes[k].end - notes[k].start) * fsec < P.glide_max_s) {
+          size_t q = std::max<size_t>(1, v.size() / 4);
+          double head = median(std::vector<double>(v.begin(), v.begin() + long(q))), tail = median(std::vector<double>(v.end() - long(q), v.end()));
+          glide = std::fabs(tail - head) > P.glide_st;
+        } }
+      if (!glide && notes[k].end - notes[k].start >= min_len) continue;
       long best = -1; double bd = 1e9;
       if (k > 0 && notes[k - 1].end == notes[k].start) { bd = std::fabs(notes[k - 1].pitch - notes[k].pitch); best = long(k) - 1; }
       if (k + 1 < notes.size() && notes[k + 1].start == notes[k].end && std::fabs(notes[k + 1].pitch - notes[k].pitch) < bd) best = long(k) + 1;
-      if (best < 0) { notes.erase(notes.begin() + k); changed = true; break; }  // isolated blip
+      if (best < 0) {  // isolated: keep it if it is a real (if short) sung note, drop blips
+        if (P.keep_isolated_s > 0 && notes[k].end - notes[k].start >= std::max(2, int(P.keep_isolated_s / fsec))) { notes[k].id = -1; continue; }
+        notes.erase(notes.begin() + k); changed = true; break;
+      }
       if (k > 0 && k + 1 < notes.size() && notes[k - 1].end == notes[k].start && notes[k + 1].start == notes[k].end) {
         // a glide between two notes: give each side its half, split where the pitch crosses the midpoint
         double mid = (notes[k - 1].pitch + notes[k + 1].pitch) / 2; int at = (notes[k].start + notes[k].end) / 2;
         for (int f = notes[k].start; f < notes[k].end; ++f)
           if (a.f0[f] > 0 && (hz_to_midi(a.f0[f]) - mid) * (notes[k - 1].pitch - mid) <= 0) { at = f; break; }
-        notes[k - 1].end = at; notes[k + 1].start = at;
+        notes[k - 1] = make(notes[k - 1].start, at); notes[k + 1] = make(at, notes[k + 1].end);
         notes.erase(notes.begin() + k); changed = true; break;
       }
-      Note& t = notes[best]; t.start = std::min(t.start, notes[k].start); t.end = std::max(t.end, notes[k].end);
+      Note& t = notes[size_t(best)]; t = make(std::min(t.start, notes[k].start), std::max(t.end, notes[k].end));
       notes.erase(notes.begin() + k); changed = true; break;
     }
+  }
+  if (P.note_gate_db > 0 && !notes.empty()) {
+    // breaths, consonants and fading ends can carry a pitch too; real notes are near the phrase's level
+    const int win = int(P.note_gate_win_s / fsec); std::vector<Note> keep;
+    for (auto& n : notes) {
+      double own = -120, around = -120;
+      for (int f = n.start; f < n.end && f < int(a.energy_db.size()); ++f) own = std::max(own, a.energy_db[size_t(f)]);
+      for (int f = std::max(0, n.start - win); f < std::min(int(a.energy_db.size()), n.end + win); ++f) around = std::max(around, a.energy_db[size_t(f)]);
+      if (own >= around - P.note_gate_db) keep.push_back(n);
+    }
+    notes = std::move(keep);
   }
   for (size_t k = 0; k < notes.size(); ++k) { notes[k].id = int(k) + 1; fill_stats(a, notes[k]); }
   return notes;

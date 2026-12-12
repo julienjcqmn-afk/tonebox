@@ -58,15 +58,53 @@ static double rms_db(const Audio& x, double t0, double t1) {
   for (size_t i = a; i < b && i < x.samples.size(); ++i) s += x.samples[i] * x.samples[i];
   return 10 * std::log10(s / double(b - a) + 1e-20);
 }
-static double envelope_centroid(const Analysis& a, double t0, double t1) {  // 300-3000 Hz
-  double num = 0, den = 0; int f0 = int(t0 / a.frame_seconds()), f1 = int(t1 / a.frame_seconds());
-  for (int f = f0; f < f1; ++f) for (int b = 0; b < int(a.spectrum[f].size()); ++b) {
-    double hz = double(b) * a.sample_rate / a.fft_size;
-    if (hz < 300 || hz > 3000) continue;
-    num += hz * a.spectrum[f][b]; den += a.spectrum[f][b];
+// spectral centroid (300-3000 Hz) of the harmonics of a note: tracks the formants
+static double envelope_centroid(const Audio& x, double t0, double t1, double midi) {
+  const double f0 = midi_to_hz(midi); double num = 0, den = 0;
+  size_t a = size_t(t0 * x.sample_rate), b = size_t(t1 * x.sample_rate);
+  for (int h = 1; h * f0 < 3000; ++h) {
+    double f = h * f0; if (f < 300) continue;
+    double re = 0, im = 0;
+    for (size_t i = a; i < b; ++i) {
+      double w = 0.5 - 0.5 * std::cos(2 * M_PI * double(i - a) / double(b - a));
+      re += w * x.samples[i] * std::cos(2 * M_PI * f * double(i) / x.sample_rate);
+      im -= w * x.samples[i] * std::sin(2 * M_PI * f * double(i) / x.sample_rate);
+    }
+    double m = std::sqrt(re * re + im * im); num += f * m; den += m;
   }
   return num / den;
 }
+static double snr_db(const std::vector<double>& ref, const std::vector<double>& y, double t0, double t1, int fs) {
+  double s = 0, e = 0;
+  for (size_t i = size_t(t0 * fs); i < size_t(t1 * fs) && i < ref.size() && i < y.size(); ++i) { s += ref[i] * ref[i]; e += (ref[i] - y[i]) * (ref[i] - y[i]); }
+  return 10 * std::log10(s / (e + 1e-30));
+}
+
+// ---------- synthetic piano-ish tones for chords mode ----------
+struct Tone { double t0, t1, midi; };
+static Audio synth_piano(const std::vector<Tone>& tones, double dur) {
+  const int fs = 44100; Audio a; a.sample_rate = fs; a.samples.assign(size_t(dur * fs), 0);
+  std::mt19937 rng(11); std::normal_distribution<double> noise(0, 1);
+  for (const Tone& t : tones) {
+    const double f0 = midi_to_hz(t.midi), B = 0.0002;  // slight string stiffness: upper partials a bit sharp
+    for (int h = 1; h <= 30 && h * f0 < 9000; ++h) {
+      double fh = h * f0 * std::sqrt(1 + B * h * h), amp = 0.18 / h, decay = 1.2 + 0.25 * h, ph = h * 1.3;
+      for (size_t i = size_t(t.t0 * fs); i < size_t(t.t1 * fs) && i < a.samples.size(); ++i) {
+        double u = double(i) / fs - t.t0, env = std::min(1.0, u / 0.005) * std::exp(-decay * u) * std::min(1.0, (t.t1 - double(i) / fs) / 0.05);
+        a.samples[i] += amp * env * std::sin(2 * M_PI * fh * u + ph);
+      }
+    }
+  }
+  for (double& v : a.samples) v += 1e-4 * noise(rng);
+  return a;
+}
+static std::vector<double> notes_in(const std::vector<Note>& ns, const Analysis& a, double t) {
+  std::vector<double> v;
+  for (const Note& n : ns) if (n.start * a.frame_seconds() <= t && t < n.end * a.frame_seconds()) v.push_back(std::round(n.pitch));
+  std::sort(v.begin(), v.end()); return v;
+}
+static std::string list(const std::vector<double>& v) { std::string s; for (double m : v) s += note_name(m).substr(0, note_name(m).find(' ')) + " "; return s; }
+
 struct Result { Audio audio; Analysis an; std::vector<Note> notes; };
 static Result edit_and_reanalyze(const Analysis& a, const std::vector<Note>& notes, int id, NoteEdit e) {
   Edits ed; ed.notes[id] = e; Result r; r.audio = render(a, notes, ed); r.an = analyze(r.audio); r.notes = detect_notes(r.an);
@@ -79,7 +117,8 @@ int main() {
   Analysis a = analyze(voice);
   auto notes = detect_notes(a);
 
-  std::printf("Note detection (%zu notes found)\n", notes.size());
+  std::printf("Note detection (%zu notes found, mode %s, polyphony %.2f)\n", notes.size(), mode_name(a.mode), a.polyphony);
+  check(a.mode == Mode::voice, "solo voice is analysed in voice mode", a.polyphony, 0);
   check(notes.size() == 5, "five notes found", double(notes.size()), 5);
   const double truth[5] = {57, 60, 60, 60, 63.7}, starts[5] = {0.10, 0.725, 1.35, 1.80, 2.35};
   for (size_t k = 0; k < notes.size() && k < 5; ++k) {
@@ -121,7 +160,7 @@ int main() {
 
   std::printf("Formant and volume\n");
   { NoteEdit e; e.formant = 3; auto r = edit_and_reanalyze(a, notes, 5, e);
-    double ratio = envelope_centroid(r.an, 2.5, 2.9) / envelope_centroid(a, 2.5, 2.9);
+    double ratio = envelope_centroid(r.audio, 2.5, 2.9, notes[4].pitch) / envelope_centroid(voice, 2.5, 2.9, notes[4].pitch);
     const Note* n = note_at(r.notes, r.an, 2.7);
     check(ratio > 1.08 && ratio < 1.3, "note 5 formants up ~3 semitones (ratio)", ratio, std::pow(2, 3 / 12.0));
     check(n && std::fabs(n->pitch - notes[4].pitch) < 0.05, "note 5 pitch kept during formant shift", n ? n->pitch : 0, notes[4].pitch); }
@@ -142,6 +181,101 @@ int main() {
     const Note* n1 = note_at(r.notes, r.an, 0.4);
     check(n1 && std::fabs(n1->start * r.an.frame_seconds() - notes[0].start * a.frame_seconds()) < 0.02, "note 1 timing unchanged (s)",
           n1 ? n1->start * r.an.frame_seconds() : 0, notes[0].start * a.frame_seconds()); }
+
+  std::printf("Natural sound\n");
+  { // a barely-there edit still runs the whole resynthesis: it must give back (almost) the same waveform
+    NoteEdit e; e.gain_db = 0.001; Edits ed; ed.notes[3] = e; Audio r = render(a, notes, ed);
+    double snr = snr_db(voice.samples, r.samples, 1.40, 1.70, 44100);
+    check(snr > 40, "untouched resynthesis = original waveform (SNR dB)", snr, 40); }
+  { // moving a note doesn't click: no jump at the note edges bigger than the voice's own
+    NoteEdit e; e.pitch_shift = 3; Edits ed; ed.notes[3] = e; Audio r = render(a, notes, ed);
+    double maxd = 0, maxo = 0;
+    for (size_t i = size_t(1.30 * 44100); i < size_t(1.80 * 44100); ++i) {
+      maxd = std::max(maxd, std::fabs(r.samples[i] - r.samples[i - 1])); maxo = std::max(maxo, std::fabs(voice.samples[i] - voice.samples[i - 1])); }
+    check(maxd < maxo * 1.6, "no clicks around a moved note (max step vs original)", maxd, maxo); }
+  { // a straightened (moved) note keeps its natural start: the first 30 ms keep the original wander
+    NoteEdit e; e.pitch_shift = 1; e.drift = 0; auto r = edit_and_reanalyze(a, notes, 2, e); const Note* n = note_at(r.notes, r.an, 0.95);
+    check(n && std::fabs(n->pitch - (notes[1].pitch + 1)) < 0.2, "moved + straightened note lands on its new pitch", n ? n->pitch : 0, notes[1].pitch + 1); }
+
+  std::printf("Stereo\n");
+  { Audio st; st.sample_rate = 44100;
+    std::vector<double> L = voice.samples, R(voice.samples.size());
+    for (size_t i = 0; i < R.size(); ++i) R[i] = 0.6 * voice.samples[i] + (i >= 20 ? 0.3 * voice.samples[i - 20] : 0);  // different, correlated
+    st.set_channels({L, R});
+    Analysis sa = analyze(st); auto sn = detect_notes(sa);
+    NoteEdit e; e.pitch_shift = 2; Edits ed; ed.notes[3] = e; Audio out = render(sa, sn, ed);
+    check(out.channel_count() == 2, "stereo in -> stereo out", out.channel_count(), 2);
+    bool same = true; for (size_t i = 0; i < size_t(1.2 * 44100); ++i) if (out.channel(0)[i] != L[i] || out.channel(1)[i] != R[i]) { same = false; break; }
+    check(same, "both channels untouched before the edit", same, 1);
+    Audio left; left.sample_rate = 44100; left.samples = out.channel(0); Audio right; right.sample_rate = 44100; right.samples = out.channel(1);
+    for (auto* ch : {&left, &right}) {
+      Analysis ca = analyze(*ch, {Mode::voice}); auto cn = detect_notes(ca); const Note* n = note_at(cn, ca, 1.55);
+      check(n && std::fabs(n->pitch - 62) < 0.1, ch == &left ? "left channel note moved +2" : "right channel note moved +2", n ? n->pitch : 0, 62);
+    }
+    double ratio = rms_db(right, 1.4, 1.7) - rms_db(left, 1.4, 1.7), was = 0;
+    { Audio l0, r0; l0.sample_rate = r0.sample_rate = 44100; l0.samples = L; r0.samples = R; was = rms_db(r0, 1.4, 1.7) - rms_db(l0, 1.4, 1.7); }
+    check(std::fabs(ratio - was) < 0.5, "left/right balance kept (dB)", ratio, was); }
+
+  std::printf("Hard-to-find vocal notes\n");
+  { // a fast run (4 x 90 ms), then a very quiet phrase after a loud one
+    const int fs = 44100; Audio v; v.sample_rate = fs; v.samples.assign(size_t(2.6 * fs), 0);
+    struct S { double t0, t1, midi, level; };
+    std::vector<S> ss = {{0.10, 0.19, 60, 1}, {0.19, 0.28, 62, 1}, {0.28, 0.37, 64, 1}, {0.37, 0.46, 65, 1},
+                         {0.70, 1.30, 67, 1}, {1.60, 2.00, 62, 0.06}, {2.05, 2.45, 64, 0.06}};
+    std::vector<double> ph(80, 0); std::mt19937 rng(5); std::normal_distribution<double> nz(0, 1);
+    for (size_t i = 0; i < v.samples.size(); ++i) {
+      double t = double(i) / fs, midi = -1, env = 0, lvl = 0;
+      for (auto& q : ss) if (t >= q.t0 && t < q.t1) { midi = q.midi; lvl = q.level; env = std::min({1.0, (t - q.t0) / 0.01, (q.t1 - t) / 0.01}); }
+      if (midi < 0) { v.samples[i] = 1e-4 * nz(rng); continue; }
+      double f0 = midi_to_hz(midi), x = 0;
+      for (int h = 1; h < 80 && h * f0 < 8000; ++h) { ph[size_t(h)] += 2 * M_PI * h * f0 / fs; x += vowel(h * f0) * std::sin(ph[size_t(h)]); }
+      v.samples[i] = 0.25 * lvl * env * x + 1e-4 * nz(rng);
+    }
+    Analysis va = analyze(v); auto vn = detect_notes(va);
+    int found = 0; const char* names[] = {"run note 1", "run note 2", "run note 3", "run note 4", "long note", "quiet note 1 (-24 dB)", "quiet note 2 (-24 dB)"};
+    for (size_t k = 0; k < ss.size(); ++k) {
+      const Note* n = note_at(vn, va, (ss[k].t0 + ss[k].t1) / 2);
+      bool ok = n && std::fabs(n->pitch - ss[k].midi) < 0.3; found += ok;
+      char what[80]; std::snprintf(what, sizeof what, "%s found (%s)", names[k], note_name(ss[k].midi).c_str());
+      check(ok, what, n ? n->pitch : 0, ss[k].midi);
+    }
+    check(int(vn.size()) == int(ss.size()), "no extra notes", double(vn.size()), double(ss.size())); }
+
+  std::printf("Chords\n");
+  { const std::vector<Tone> tones = {{0.10, 1.20, 60}, {0.10, 1.20, 64}, {0.10, 1.20, 67},           // C major
+                                     {1.40, 2.50, 57}, {1.40, 2.50, 60}, {1.40, 2.50, 64}, {1.40, 2.50, 69},  // A minor, 4 notes
+                                     {2.70, 3.30, 62}};                                            // a single D4
+    Audio pia = synth_piano(tones, 3.5);
+    write_wav("test-chords.wav", pia);
+    Analysis ca = analyze(pia); auto cn = detect_notes(ca);
+    std::printf("  (%zu notes, mode %s, polyphony %.2f)\n", cn.size(), mode_name(ca.mode), ca.polyphony);
+    check(ca.mode == Mode::chords, "chords are analysed in chords mode", ca.polyphony, 0.3);
+    auto c1 = notes_in(cn, ca, 0.6), c2 = notes_in(cn, ca, 1.9), c3 = notes_in(cn, ca, 3.0);
+    std::printf("  heard: [%s] [%s] [%s]\n", list(c1).c_str(), list(c2).c_str(), list(c3).c_str());
+    check(c1 == std::vector<double>{60, 64, 67}, "C major chord: C4 E4 G4", double(c1.size()), 3);
+    check(c2 == std::vector<double>{57, 60, 64, 69}, "A minor chord: A3 C4 E4 A4", double(c2.size()), 4);
+    check(c3 == std::vector<double>{62}, "single D4", double(c3.size()), 1);
+    check(cn.size() == 8, "exactly the 8 notes played (no pieces or flickers)", double(cn.size()), 8);
+    int e4 = 0; for (const Note& n : cn) if (std::round(n.pitch) == 64 && n.start * ca.frame_seconds() < 0.6) e4 = n.id;
+    if (e4) {
+      NoteEdit e; e.pitch_shift = 1; Edits ed; ed.notes[e4] = e;
+      Audio out = render(ca, cn, ed); Analysis ra = analyze(out, {Mode::chords}); auto rn = detect_notes(ra);
+      auto m1 = notes_in(rn, ra, 0.6), m2 = notes_in(rn, ra, 1.9);
+      std::printf("  after moving E4 up: [%s] [%s]\n", list(m1).c_str(), list(m2).c_str());
+      check(m1 == std::vector<double>{60, 65, 67}, "E4 moved to F4 inside the chord; C4 and G4 stay", double(m1.size()), 3);
+      check(m2 == c2, "next chord untouched", double(m2.size()), double(c2.size()));
+      bool same = true; for (size_t i = size_t(2.0 * 44100); i < out.samples.size(); ++i) if (out.samples[i] != pia.samples[i]) { same = false; break; }
+      check(same, "audio after the edited chord bit-identical", same, 1);
+      double d = rms_db(out, 0.3, 1.0) - rms_db(pia, 0.3, 1.0);
+      check(std::fabs(d) < 1.0, "chord loudness kept after the move (dB)", d, 0);
+      // the whole chord up a whole step: C major -> D major (the notes share many harmonics)
+      Edits all; for (const Note& n : cn) if (n.start * ca.frame_seconds() < 0.6) all.notes[n.id].pitch_shift = 2;
+      Audio o2 = render(ca, cn, all); Analysis r2 = analyze(o2, {Mode::chords}); auto n2 = detect_notes(r2);
+      auto d1 = notes_in(n2, r2, 0.6);
+      std::printf("  whole chord up 2: [%s]\n", list(d1).c_str());
+      check(d1 == std::vector<double>{62, 66, 69}, "whole C major chord moved to D major", double(d1.size()), 3);
+    } else check(false, "E4 in the first chord to edit", 0, 1);
+  }
 
   std::printf("Edge cases\n");
   { Audio silent; silent.sample_rate = 44100; silent.samples.assign(44100, 0.0);

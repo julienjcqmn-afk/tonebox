@@ -1,7 +1,7 @@
 // Command-line front end for the Tonebox engine (the plugin will use the same engine).
-//   tonebox analyze in.wav [notes.json]
-//   tonebox render  in.wav edits.json out.wav
-//   tonebox tune    in.wav out.wav --key C --scale major [--amount 1] [--drift 1]
+//   tonebox analyze in.wav [notes.json] [--mode automatic|voice|chords]
+//   tonebox render  in.wav edits.json out.wav [--mode ...]
+//   tonebox tune    in.wav out.wav --key C --scale major [--amount 1] [--drift 0] [--mode ...]
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -19,18 +19,19 @@ static void print_notes(const Analysis& a, const std::vector<Note>& notes) {
 }
 
 static json notes_json(const Analysis& a, const std::vector<Note>& notes) {
-  json j; j["frame_seconds"] = a.frame_seconds(); j["notes"] = json::array();
+  json j; j["frame_seconds"] = a.frame_seconds(); j["mode"] = mode_name(a.mode); j["polyphony"] = a.polyphony;
+  j["channels"] = a.source.channel_count(); j["notes"] = json::array();
   for (const Note& n : notes)
     j["notes"].push_back({{"id", n.id}, {"start", n.start * a.frame_seconds()}, {"end", n.end * a.frame_seconds()},
                           {"pitch", n.pitch}, {"name", note_name(n.pitch)}, {"drift", n.drift},
-                          {"vibrato_depth", n.vibrato_depth}, {"vibrato_rate", n.vibrato_rate}});
+                          {"vibrato_depth", n.vibrato_depth}, {"vibrato_rate", n.vibrato_rate}, {"track", n.track}});
   std::vector<double> curve; for (double f : a.f0) curve.push_back(f > 0 ? hz_to_midi(f) : 0);
   j["pitch_curve"] = curve;
   return j;
 }
 
 static Edits edits_from_json(const json& j) {
-  Edits e; e.transition_ms = j.value("transition_ms", 40.0);
+  Edits e; e.transition_ms = j.value("transition_ms", 60.0);
   for (const json& n : j.at("notes")) {
     NoteEdit ne;
     ne.pitch_shift = n.value("pitch_shift", 0.0); ne.drift = n.value("drift", 1.0); ne.vibrato = n.value("vibrato", 1.0);
@@ -48,27 +49,30 @@ int main(int argc, char** argv) {
       for (size_t i = 0; i + 1 < a.size(); ++i) if (a[i] == k) return a[i + 1];
       return d;
     };
+    AnalyzeOptions ao; ao.mode = mode_from_name(opt("--mode", "automatic"));
     if (a.size() >= 2 && a[0] == "analyze") {
-      Analysis an = analyze(read_wav(a[1])); auto notes = detect_notes(an); print_notes(an, notes);
-      if (a.size() >= 3) std::ofstream(a[2]) << notes_json(an, notes).dump(1);
+      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an);
+      std::printf("mode: %s (polyphony %.2f), %d channel(s)\n", mode_name(an.mode), an.polyphony, an.source.channel_count());
+      print_notes(an, notes);
+      if (a.size() >= 3 && a[2].rfind("--", 0) != 0) std::ofstream(a[2]) << notes_json(an, notes).dump(1);
       return 0;
     }
     if (a.size() >= 4 && a[0] == "render") {
-      Analysis an = analyze(read_wav(a[1])); auto notes = detect_notes(an);
+      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an);
       json ej; std::ifstream(a[2]) >> ej;
       write_wav(a[3], render(an, notes, edits_from_json(ej)));
       return 0;
     }
     if (a.size() >= 3 && a[0] == "tune") {
-      Analysis an = analyze(read_wav(a[1])); auto notes = detect_notes(an);
+      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an);
       Edits e = tune_to_scale(notes, opt("--key", "C"), opt("--scale", "major"), std::stod(opt("--amount", "1")),
-                              std::stod(opt("--drift", "1")));
+                              std::stod(opt("--drift", "0")));
       write_wav(a[2], render(an, notes, e));
       std::printf("tuned %zu of %zu notes\n", e.notes.size(), notes.size());
       return 0;
     }
     std::fprintf(stderr, "usage:\n  tonebox analyze in.wav [notes.json]\n  tonebox render in.wav edits.json out.wav\n"
-                         "  tonebox tune in.wav out.wav --key C --scale major [--amount 1] [--drift 1]\n");
+                         "  tonebox tune in.wav out.wav --key C --scale major [--amount 1] [--drift 0]\n  (all take --mode automatic|voice|chords)\n");
     return 2;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

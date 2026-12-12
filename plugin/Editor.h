@@ -70,7 +70,8 @@ class EditorComponent : public juce::Component, private juce::Timer {
   juce::Slider drift_, vibrato_, formant_, gain_, amount_;
   juce::Label driftL_, vibratoL_, formantL_, gainL_, amountL_, tuneL_;
   juce::TextButton snap_{"Snap to semitone"}, reset_{"Reset notes"}, tune_{"Tune all notes"};
-  juce::ComboBox key_, scale_;
+  juce::ComboBox key_, scale_, mode_;
+  juce::Label modeL_;
   juce::LookAndFeel_V4 laf_;
 };
 

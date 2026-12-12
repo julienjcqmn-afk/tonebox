@@ -9,6 +9,13 @@ const juce::Colour bg{0xff15171c}, row{0xff1b1e24}, blackRow{0xff171a1f}, grid{0
     panel{0xff1c1f25}, playhead{0xffff5a5a};
 }
 
+// A moved note becomes steady and in tune (user decision): its slow wander is straightened, unless
+// the user set the wander themselves. Moved back home, it gets its natural wander back.
+static void pitchMoved(NoteEdit& e) {
+  if (std::fabs(e.pitch_shift) > 1e-9) { if (e.drift == 1) e.drift = 0; }
+  else if (e.drift == 0) e.drift = 1;
+}
+
 // ======================= PianoRoll =======================
 PianoRoll::PianoRoll(Session& s) : session_(s) { setWantsKeyboardFocus(true); refresh(); }
 
@@ -93,27 +100,41 @@ void PianoRoll::paint(juce::Graphics& g) {
     return;
   }
   const double fs = analysis_->frame_seconds();
-  // original pitch curve (grey)
-  juce::Path orig; bool pen = false;
-  for (size_t i = 0; i < analysis_->frames(); ++i) {
-    double f = analysis_->f0[i];
-    if (f <= 0) { pen = false; continue; }
-    juce::Point<float> p(xOf(i * fs), yOf(hz_to_midi(f)));
-    if (!pen) orig.startNewSubPath(p); else orig.lineTo(p);
-    pen = true;
+  // original pitch (grey): the voice's pitch curve, or each chord note's own line
+  juce::Path orig;
+  if (!analysis_->f0.empty()) {
+    bool pen = false;
+    for (size_t i = 0; i < analysis_->f0.size(); ++i) {
+      double f = analysis_->f0[i];
+      if (f <= 0) { pen = false; continue; }
+      juce::Point<float> p(xOf(i * fs), yOf(hz_to_midi(f)));
+      if (!pen) orig.startNewSubPath(p); else orig.lineTo(p);
+      pen = true;
+    }
+  } else {
+    for (auto& n : notes_) {
+      bool pen = false;
+      for (size_t k = 0; k < n.track.size(); ++k) {
+        if (n.track[k] <= 0) { pen = false; continue; }
+        juce::Point<float> p(xOf((n.start + double(k)) * fs), yOf(n.track[k]));
+        if (!pen) orig.startNewSubPath(p); else orig.lineTo(p);
+        pen = true;
+      }
+    }
   }
   g.setColour(curve); g.strokePath(orig, juce::PathStrokeType(1.2f));
   // blobs and the edited pitch curve on top
   for (auto& n : notes_) {
     auto r = blobRect(n); bool sel = selected_.count(n.id) > 0;
-    g.setColour((sel ? blobSel : blob).withAlpha(0.82f)); g.fillRoundedRectangle(r, std::min(6.0f, r.getHeight() / 2));
+    const float alpha = analysis_->mode == Mode::chords ? juce::jlimit(0.35f, 0.82f, 0.82f + float(n.level_db) / 40.0f) : 0.82f;
+    g.setColour((sel ? blobSel : blob).withAlpha(alpha)); g.fillRoundedRectangle(r, std::min(6.0f, r.getHeight() / 2));
     g.setColour((sel ? blobSel : blob).brighter(0.4f)); g.drawRoundedRectangle(r, std::min(6.0f, r.getHeight() / 2), 1.0f);
     auto it = edits_.notes.find(n.id); NoteEdit e = it != edits_.notes.end() ? it->second : NoteEdit{};
     PitchParts parts = split_pitch(*analysis_, n);
     juce::Path p; bool started = false;
     double len = n.end - n.start;
     for (int k = 0; k < int(len); ++k) {
-      if (analysis_->f0[n.start + k] <= 0) { started = false; continue; }
+      if (size_t(k) >= n.track.size() || n.track[size_t(k)] <= 0) { started = false; continue; }
       double m = n.pitch + e.pitch_shift + e.drift * parts.drift[k] + e.vibrato * parts.vibrato[k];
       double s = n.start * fs + e.time_shift + k * fs * e.stretch;
       juce::Point<float> pt(xOf(s), yOf(m));
@@ -146,7 +167,8 @@ void PianoRoll::mouseDown(const juce::MouseEvent& e) {
   if (e.mods.isShiftDown() || e.mods.isCommandDown()) {
     auto s = selected_; if (s.count(n->id)) s.erase(n->id); else s.insert(n->id); setSelection(s);
   } else if (!selected_.count(n->id)) setSelection({n->id});
-  drag_ = edge ? Drag::stretch : Drag::move; dragAnchor_ = n->id;
+  const bool chords = analysis_ && analysis_->mode == Mode::chords;  // timing edits are voice-only
+  drag_ = edge && !chords ? Drag::stretch : Drag::move; dragAnchor_ = n->id;
   dragOrigin_.clear(); for (int id : selected_) dragOrigin_[id] = edits_.notes.count(id) ? edits_.notes[id] : NoteEdit{};
 }
 
@@ -169,9 +191,10 @@ void PianoRoll::mouseDrag(const juce::MouseEvent& e) {
     double base = anchor->pitch + dragOrigin_[dragAnchor_].pitch_shift, target = base + dSemis;
     if (!e.mods.isAltDown()) target = std::round(target);
     double delta = target - base;
-    bool timeMove = std::fabs(d.x) > std::fabs(d.y) * 1.5 || e.mods.isCommandDown();
+    bool timeMove = (std::fabs(d.x) > std::fabs(d.y) * 1.5 || e.mods.isCommandDown()) && analysis_->mode != Mode::chords;
     for (auto& [id, orig] : dragOrigin_) {
-      NoteEdit& ne = editFor(id); ne.pitch_shift = orig.pitch_shift + delta;
+      NoteEdit& ne = editFor(id); ne.pitch_shift = orig.pitch_shift + delta; ne.drift = orig.drift;
+      if (std::fabs(delta) > 1e-9) pitchMoved(ne);
       ne.time_shift = timeMove ? orig.time_shift + dSec : orig.time_shift;
     }
   } else {
@@ -189,7 +212,7 @@ void PianoRoll::mouseUp(const juce::MouseEvent&) {
 
 void PianoRoll::mouseDoubleClick(const juce::MouseEvent& e) {
   if (auto* n = noteAt(e.position)) {  // snap this note's centre exactly onto the nearest semitone
-    NoteEdit& ne = editFor(n->id); ne.pitch_shift = std::round(n->pitch + ne.pitch_shift) - n->pitch;
+    NoteEdit& ne = editFor(n->id); ne.pitch_shift = std::round(n->pitch + ne.pitch_shift) - n->pitch; pitchMoved(ne);
     repaint(); if (onEdited) onEdited();
   }
 }
@@ -220,7 +243,7 @@ bool PianoRoll::keyPressed(const juce::KeyPress& k) {
   }
   if (k == juce::KeyPress::upKey || k == juce::KeyPress::downKey) {
     double d = (k == juce::KeyPress::upKey ? 1 : -1) * (k.getModifiers().isAltDown() ? 0.1 : 1.0);
-    for (int id : selected_) editFor(id).pitch_shift += d;
+    for (int id : selected_) { NoteEdit& ne = editFor(id); ne.pitch_shift += d; pitchMoved(ne); }
     repaint(); if (onEdited) onEdited(); return true;
   }
   if (k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) {
@@ -267,11 +290,28 @@ EditorComponent::EditorComponent(Session& s) : session_(s), roll_(s) {
   int sid = 1; for (auto* sc : {"major", "minor", "chromatic", "pentatonic", "minor-pentatonic", "blues"}) scale_.addItem(sc, sid++);
   scale_.setSelectedId(1); addAndMakeVisible(scale_);
   addAndMakeVisible(snap_); addAndMakeVisible(reset_); addAndMakeVisible(tune_);
+  modeL_.setText("Detect", juce::dontSendNotification); modeL_.setColour(juce::Label::textColourId, colours::dim);
+  addAndMakeVisible(modeL_);
+  mode_.addItem("Automatic", 1); mode_.addItem("Voice (one note at a time)", 2); mode_.addItem("Chords (several notes)", 3);
+  mode_.setSelectedId(1, juce::dontSendNotification); addAndMakeVisible(mode_);
+  mode_.onChange = [this] {
+    const Mode want = mode_.getSelectedId() == 3 ? Mode::chords : mode_.getSelectedId() == 2 ? Mode::voice : Mode::automatic;
+    if (want == session_.edits().analysis_mode) return;
+    auto apply = [this, want] { Edits e = roll_.liveEdits(); e.analysis_mode = want; session_.setEdits(e); roll_.setSelection({}); };
+    bool hasEdits = false; for (auto& [id, ne] : roll_.liveEdits().notes) if (!ne.is_identity()) hasEdits = true;
+    if (!hasEdits) { apply(); return; }
+    juce::AlertWindow::showOkCancelBox(juce::MessageBoxIconType::QuestionIcon, "Detect notes again?",
+        "If the notes come out different, your note edits on this clip are cleared.", "Detect again", "Cancel", this,
+        juce::ModalCallbackFunction::create([this, apply](int ok) {
+          if (ok) apply();
+          else { const Mode m = session_.edits().analysis_mode; mode_.setSelectedId(m == Mode::chords ? 3 : m == Mode::voice ? 2 : 1, juce::dontSendNotification); }
+        }));
+  };
   snap_.onClick = [this] {
     auto notes = session_.notes();
     applyToSelection([&](NoteEdit&) {});
     for (int id : roll_.selection()) for (auto& n : notes) if (n.id == id) {
-      NoteEdit& e = roll_.liveEdits().notes[id]; e.pitch_shift = std::round(n.pitch + e.pitch_shift) - n.pitch;
+      NoteEdit& e = roll_.liveEdits().notes[id]; e.pitch_shift = std::round(n.pitch + e.pitch_shift) - n.pitch; pitchMoved(e);
     }
     commit();
   };
@@ -281,7 +321,7 @@ EditorComponent::EditorComponent(Session& s) : session_(s), roll_(s) {
                             amount_.getValue() / 100.0, 1.0);
     for (auto& [id, ne] : t.notes) {
       NoteEdit& e = roll_.liveEdits().notes[id];
-      e.pitch_shift = ne.pitch_shift;
+      e.pitch_shift = ne.pitch_shift; pitchMoved(e);
     }
     commit();
   };
@@ -305,6 +345,9 @@ void EditorComponent::updatePanel() {
   auto sel = roll_.selection(); bool any = !sel.empty();
   for (juce::Component* c : std::initializer_list<juce::Component*>{&drift_, &vibrato_, &formant_, &gain_, &snap_, &reset_})
     c->setEnabled(any);
+  auto an = session_.analysis();
+  if (an && an->mode == Mode::chords) formant_.setEnabled(false);  // formant edits are voice-only
+  { const Mode m = session_.edits().analysis_mode; mode_.setSelectedId(m == Mode::chords ? 3 : m == Mode::voice ? 2 : 1, juce::dontSendNotification); }
   if (any) {
     NoteEdit e = roll_.liveEdits().notes.count(*sel.begin()) ? roll_.liveEdits().notes[*sel.begin()] : NoteEdit{};
     drift_.setValue(e.drift * 100, juce::dontSendNotification); vibrato_.setValue(e.vibrato * 100, juce::dontSendNotification);
@@ -319,7 +362,13 @@ void EditorComponent::timerCallback() {
     case Session::State::empty: s = "Waiting for audio"; break;
     case Session::State::analysing: s = "Analysing..."; break;
     case Session::State::failed: s = "Analysis failed"; break;
-    case Session::State::ready: s = session_.renderPending() ? "Rendering..." : juce::String(int(session_.notes().size())) + " notes"; break;
+    case Session::State::ready: {
+      auto an = session_.analysis();
+      s = session_.renderPending() ? juce::String("Rendering...")
+                                   : juce::String(int(session_.notes().size())) + " notes" + (an ? (an->mode == Mode::chords ? ", chords" : ", voice") : "")
+                                     + (an && an->source.channel_count() > 1 ? ", stereo" : "");
+      break;
+    }
   }
   status_.setText(s, juce::dontSendNotification);
 }
@@ -342,6 +391,7 @@ void EditorComponent::resized() {
   row = side.removeFromTop(26); key_.setBounds(row.removeFromLeft(70)); row.removeFromLeft(6); scale_.setBounds(row);
   side.removeFromTop(6); amountL_.setBounds(side.removeFromTop(18)); amount_.setBounds(side.removeFromTop(26));
   side.removeFromTop(8); tune_.setBounds(side.removeFromTop(30));
+  side.removeFromTop(16); modeL_.setBounds(side.removeFromTop(18)); mode_.setBounds(side.removeFromTop(26));
 }
 
 }  // namespace tonebox

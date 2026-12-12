@@ -16,13 +16,16 @@ list(FILTER WORLD_SRC EXCLUDE REGEX "synthesisrealtime|codec")
 add_library(world STATIC ${WORLD_SRC})
 target_include_directories(world PUBLIC third_party/World/src)
 
-add_library(tonebox_engine STATIC engine/audio.cpp engine/analysis.cpp engine/render.cpp)
-target_link_libraries(tonebox_engine PUBLIC world)
+add_library(tonebox_engine STATIC engine/audio.cpp engine/analysis.cpp engine/render.cpp engine/poly.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(tonebox_engine PUBLIC world Threads::Threads)
 target_compile_options(tonebox_engine PRIVATE -Wall -Wextra)
 
 add_executable(tonebox cli/tonebox.cpp)
 target_link_libraries(tonebox tonebox_engine)
 
+add_executable(tune_voice tools/tune_voice.cpp)
+target_link_libraries(tune_voice tonebox_engine)
 add_executable(engine_tests tests/engine_tests.cpp)
 target_link_libraries(engine_tests tonebox_engine)
 

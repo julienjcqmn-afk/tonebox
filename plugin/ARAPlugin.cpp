@@ -40,7 +40,7 @@ class ToneboxModification final : public ARAAudioModification, private ARAAudioS
     std::shared_ptr<ARAAudioSourceReader> reader(new ARAAudioSourceReader(src),
         [](ARAAudioSourceReader* r) { MessageManager::callAsync([r] { delete r; }); });
     session.setAudioLoader([src, reader] {
-      // read the whole clip (non-realtime background thread), mix to mono
+      // read the whole clip (non-realtime background thread), every channel
       const auto len = int(src->getSampleCount()); const int ch = int(src->getChannelCount());
       if (ch < 1 || len < 1) throw std::runtime_error("empty audio source");
       AudioBuffer<float> buf(ch, len);
@@ -52,8 +52,10 @@ class ToneboxModification final : public ARAAudioModification, private ARAAudioS
         if (!ok && (attempt == 0 || attempt % 8 == 7)) tbLog("read attempt " + String(attempt + 1) + " failed (reader valid: " + (reader->isValid() ? "yes" : "no") + ")");
       }
       if (!ok) throw std::runtime_error("could not read audio from the host");
-      Audio a; a.sample_rate = int(std::lround(src->getSampleRate())); a.samples.resize(size_t(len));
-      for (int i = 0; i < len; ++i) { double s = 0; for (int c = 0; c < ch; ++c) s += buf.getSample(c, i); a.samples[size_t(i)] = s / ch; }
+      Audio a; a.sample_rate = int(std::lround(src->getSampleRate()));
+      std::vector<std::vector<double>> chans(static_cast<size_t>(ch), std::vector<double>(size_t(len)));
+      for (int c = 0; c < ch; ++c) { const float* p = buf.getReadPointer(c); for (int i = 0; i < len; ++i) chans[size_t(c)][size_t(i)] = p[i]; }
+      a.set_channels(std::move(chans));
       tbLog("read ok: " + String(len) + " samples");
       return a;
     });
@@ -82,10 +84,16 @@ class ToneboxPlaybackRenderer final : public ARAPlaybackRenderer {
       auto range = block.getIntersectionWith(play);
       if (range.isEmpty()) continue;
       const int64 offset = region->getStartInAudioModificationSamples() - play.getStart();
-      for (int64 s = range.getStart(); s < range.getEnd(); ++s) {
-        const int64 src = s + offset;
-        const float v = (src >= 0 && src < int64(audio->samples.size())) ? float(audio->samples[size_t(src)]) : 0.0f;
-        for (int c = 0; c < numChannels; ++c) buffer.addSample(c, int(s - block.getStart()), v);
+      // stereo clip -> left/right as they are; mono clip -> the same on every output; stereo clip on a
+      // mono output -> the mix
+      const int srcCh = audio->channel_count(), outCh = buffer.getNumChannels();
+      const int64 n = int64(audio->samples.size());
+      for (int c = 0; c < outCh; ++c) {
+        const auto& x = outCh == 1 ? audio->samples : audio->channel(std::min(c, srcCh - 1));
+        for (int64 s = range.getStart(); s < range.getEnd(); ++s) {
+          const int64 src = s + offset;
+          if (src >= 0 && src < n) buffer.addSample(c, int(s - block.getStart()), float(x[size_t(src)]));
+        }
       }
     }
     return ok;

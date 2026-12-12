@@ -31,7 +31,7 @@ class Session : private juce::Thread {
 
   // Edits: read/modify on the message thread; every change schedules a background re-render.
   Edits edits() const;
-  void setEdits(const Edits& e);
+  void setEdits(const Edits& e);  // a different analysis_mode re-analyses (and drops note edits)
   void setEditsFromJson(const juce::String& json);  // used when Logic restores a project
   juce::String editsToJson() const;
 
@@ -48,6 +48,8 @@ class Session : private juce::Thread {
 
   mutable std::mutex mutex_;
   Audio pendingAudio_; bool audioWanted_ = false;
+  Audio audio_;               // the clip itself, kept for re-analysis when the mode changes
+  Mode analysedMode_ = Mode::automatic;  // the mode the user had picked for the current analysis
   std::function<Audio()> pendingLoader_;
   std::shared_ptr<const Analysis> analysis_;
   std::vector<Note> notes_;
