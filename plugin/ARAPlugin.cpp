@@ -98,7 +98,8 @@ class ToneboxPlaybackRenderer final : public ARAPlaybackRenderer {
 // ---------- document controller (also stores edits in the host project) ----------
 class ToneboxDocumentController final : public ARADocumentControllerSpecialisation {
  public:
-  using ARADocumentControllerSpecialisation::ARADocumentControllerSpecialisation;
+  ToneboxDocumentController(const ARA::PlugIn::PlugInEntry* entry, const ARA::ARADocumentControllerHostInstance* host)
+      : ARADocumentControllerSpecialisation(entry, host) { tbLog("ARA document created"); }
 
  protected:
   ARAAudioModification* doCreateAudioModification(ARAAudioSource* s, ARA::ARAAudioModificationHostRef ref,
@@ -131,9 +132,15 @@ class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAEx
  public:
   ToneboxProcessor()
       : AudioProcessor(BusesProperties().withInput("Input", AudioChannelSet::stereo(), true)
-                                        .withOutput("Output", AudioChannelSet::stereo(), true)) {}
+                                        .withOutput("Output", AudioChannelSet::stereo(), true)) {
+    tbLog("plugin instance created (Tonebox build " __DATE__ " " __TIME__ ")");
+  }
   const String getName() const override { return "Tonebox"; }
-  void prepareToPlay(double sr, int block) override { prepareToPlayForARA(sr, block, getMainBusNumOutputChannels(), getProcessingPrecision()); }
+  void prepareToPlay(double sr, int block) override {
+    tbLog(String("prepareToPlay ") + String(sr) + " Hz, host: " + PluginHostType().getHostDescription() + ", format: "
+          + getWrapperTypeDescription(wrapperType) + ", ARA bound: " + (isBoundToARA() ? "yes" : "no")
+          + ", playback role: " + (isPlaybackRenderer() ? "yes" : "no") + ", editor role: " + (isEditorView() ? "yes" : "no"));
+    prepareToPlayForARA(sr, block, getMainBusNumOutputChannels(), getProcessingPrecision()); }
   void releaseResources() override { releaseResourcesForARA(); }
   bool isBusesLayoutSupported(const BusesLayout& l) const override {
     auto o = l.getMainOutputChannelSet(); return (o == AudioChannelSet::mono() || o == AudioChannelSet::stereo()) && l.getMainInputChannelSet() == o;
@@ -248,6 +255,7 @@ AudioProcessorEditor* ToneboxProcessor::createEditor() { return new ToneboxEdito
 }  // namespace tonebox
 
 const ARA::ARAFactory* JUCE_CALLTYPE createARAFactory() {
+  tonebox::tbLog("host asked for the ARA factory");
   return juce::ARADocumentControllerSpecialisation::createARAFactory<tonebox::ToneboxDocumentController>();
 }
 
