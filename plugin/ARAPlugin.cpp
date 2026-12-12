@@ -224,13 +224,10 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
                             private ARAPlaybackRegion::Listener, private Timer {
  public:
   explicit ToneboxEditor(ToneboxProcessor& p) : AudioProcessorEditor(&p), AudioProcessorEditorARAExtension(&p), proc(p) {
-    if (auto* view = getARAEditorView()) {
-      view->addListener(this);
-      onNewSelection(view->getViewSelection());  // what's selected when the window opens
-      if (!region) showFirstRegionInDocument(*view);
-    }
-    tbLog(String("editor opened, ARA view: ") + (isARAEditorView() ? "yes" : "no") + ", region shown: " + (region ? "yes" : "no"));
-    if (!isARAEditorView()) {  // record-first mode (Ableton Live, or any host without ARA)
+    if (isARAEditorView()) enterAraMode();
+    tbLog(String("editor opened, ARA view: ") + (isARAEditorView() ? "yes" : "no") + ", ARA bound: " + (proc.isBoundToARA() ? "yes" : "no")
+          + ", region shown: " + (region ? "yes" : "no"));
+    if (!araListening) {  // record-first mode (Ableton Live, or any host without ARA); switches to ARA if the host connects later
       recordButton.onClick = [this] {
         if (proc.capture.mode() == Capture::Mode::idle || proc.capture.mode() == Capture::Mode::done) {
           proc.capture.arm(proc.sampleRate.load(), ToneboxProcessor::maxTakeSeconds);
@@ -247,7 +244,7 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
     setResizable(true, false); setResizeLimits(700, 400, 4000, 2400);
     setSize(1100, 620); startTimerHz(30);
   }
-  ~ToneboxEditor() override { detach(); if (auto* v = getARAEditorView()) v->removeListener(this); }
+  ~ToneboxEditor() override { detach(); if (araListening) if (auto* v = getARAEditorView()) v->removeListener(this); }
 
   void paint(Graphics& g) override {
     g.fillAll(Colour(0xff15171c));
@@ -262,9 +259,8 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
       return;
     }
     g.setColour(Colour(0xffc9ced8)); g.setFont(FontOptions(16.0f));
-    g.drawFittedText(isARAEditorView() ? "Select a region in Logic to edit it with Tonebox."
-                                       : "Tonebox works through ARA. In Logic Pro, choose Tonebox as an ARA plugin\n"
-                                         "on an audio track (it appears in the region's ARA menu).",
+    g.drawFittedText(isARAEditorView() ? "Click the vocal region in Logic to edit it with Tonebox.\n(The first analysis takes a few seconds.)"
+                                       : "Put Tonebox in the first Audio FX slot of an audio track.",
                      getLocalBounds().reduced(30), Justification::centred, 3);
   }
   void resized() override {
@@ -277,6 +273,20 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
   }
 
  private:
+  // ARA mode: follow the host's region selection. Also called later if the host connects ARA after the window opened.
+  void enterAraMode() {
+    auto* view = getARAEditorView();
+    if (!view || araListening) return;
+    araListening = true;
+    if (recordEditor) {
+      removeChildComponent(recordEditor.get()); recordEditor.reset();
+      removeChildComponent(&recordButton); removeChildComponent(&infoLabel);
+    }
+    view->addListener(this);
+    onNewSelection(view->getViewSelection());  // what's selected when the window opens
+    if (!region) showFirstRegionInDocument(*view);
+    resized(); repaint();
+  }
   // nothing selected yet: show the first Tonebox region of the project rather than an empty window
   void showFirstRegionInDocument(ARAEditorView& view) {
     auto* doc = view.getDocumentController()->getDocument<ARADocument>();
@@ -327,6 +337,8 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
         if (proc.session.state() == Session::State::ready && proc.session.analysis() && proc.session.analysis()->sample_rate != int(std::lround(sr)))
           info += "  The project sample rate changed: playback is off until you record again.";
       } else info = "Press Record, then play your song.";
+      if (proc.isBoundToARA())
+        info = "Logic connected Tonebox through ARA but not this window: close the Tonebox window and open it again.";
     }
     recordButton.setColour(TextButton::buttonColourId, m == Capture::Mode::recording ? Colour(0xffc0392b) : m == Capture::Mode::armed ? Colour(0xff8a5a00) : Colour(0xff2a2e37));
     infoLabel.setText(info, dontSendNotification);
@@ -334,6 +346,12 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
     if (recordEditor->isVisible() != show) { recordEditor->setVisible(show); repaint(); }
   }
   void timerCallback() override {
+    if (!araListening && isARAEditorView()) {
+      tbLog("ARA connected after the window opened: switching to ARA mode");
+      enterAraMode();
+    }
+    if (araListening && !region && ++idleTicks % 30 == 0)  // the host may add regions after the window opened
+      if (auto* view = getARAEditorView()) showFirstRegionInDocument(*view);
     if (recordEditor) {
       updateRecordUi();
       const double song = proc.songSeconds.load();
@@ -354,6 +372,8 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
   Label infoLabel;
   ToneboxModification* currentMod = nullptr;
   ARAPlaybackRegion* region = nullptr;
+  bool araListening = false;
+  int idleTicks = 0;
 };
 
 AudioProcessorEditor* ToneboxProcessor::createEditor() { return new ToneboxEditor(*this); }

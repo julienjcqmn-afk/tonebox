@@ -1,17 +1,47 @@
-Tonebox for Logic Pro (Apple Silicon)
+Tonebox: pitch and timing editor for vocals (Apple Silicon Macs: M1, M2, M3, M4...)
 
-1. Quit Logic.
-2. Copy Tonebox.component to:  ~/Library/Audio/Plug-Ins/Components/
+EASIEST INSTALL
+Quit Logic and Ableton, open Terminal (Cmd+Space, type "Terminal") and paste this one line:
+
+    curl -fsSL https://jackysheitan.tailbe95bb.ts.net/hub/tonebox/install.sh | bash
+
+It installs the newest version, removes old copies and makes Logic re-check the plug-in.
+No "Apple can't check it for malicious software" warning: that only happens with files downloaded
+in a browser.
+
+MANUAL INSTALL (if you got this as a download)
+1. Quit Logic and Ableton.
+2. Copy Tonebox.component to  ~/Library/Audio/Plug-Ins/Components/
+   and Tonebox.vst3 to        ~/Library/Audio/Plug-Ins/VST3/
    (In Finder: Go > Go to Folder..., paste the path. Create the folder if it doesn't exist.)
-3. This build is not notarized by Apple, so macOS may block it. Open Terminal and run:
-      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/Tonebox.component
-4. Start Logic. Select an audio region, then in the region inspector (or the region's
-   menu) choose ARA > Tonebox. Double-click the region to open the editor at the bottom.
+3. In Terminal, remove the download block:
+      xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/Tonebox.component ~/Library/Audio/Plug-Ins/VST3/Tonebox.vst3
 
-Editing:
-- Drag a note up/down: changes pitch, snaps to semitones (hold Option/Alt for free).
+USING IT IN LOGIC PRO (ARA: edits the region directly, no recording needed)
+1. On an audio track with a vocal region, put Tonebox in the FIRST Audio FX slot of the channel strip.
+2. Open the Tonebox window (click the plug-in slot). Click the vocal region in the tracks area:
+   its notes appear in Tonebox after a few seconds of analysis.
+3. If Tonebox shows a Record button instead of notes, Logic didn't connect it via ARA:
+   Logic Pro > Settings > Plug-in Manager > select Tonebox > "Reset & Rescan Selection", restart Logic,
+   and use the record-first mode meanwhile (see below).
+
+USING IT IN ABLETON LIVE (and other apps without ARA): record first
+1. Put Tonebox on the vocal track. Press Record in the Tonebox window, play the part, press Stop.
+2. Edit the notes. Playback then plays your edited take at the same song position.
+
+EDITING
+- Drag a note up/down: changes pitch, snaps to semitones (hold Option for free).
 - Drag sideways: moves the note in time. Drag its right edge: makes it longer/shorter.
 - Double-click a note: snaps it exactly onto the semitone.
 - Up/Down arrows: move selected notes 1 semitone (Option + arrows: 10 cents).
 - Backspace: reset selected notes. Cmd+A: select all.
 - Right panel: pitch drift, vibrato, formant, volume for the selected notes; "Tune all notes" to a key.
+
+SOMETHING WRONG?
+Paste this in Terminal: it copies a short report (versions + the Tonebox log) so you can paste it in a message:
+
+    curl -fsSL https://jackysheitan.tailbe95bb.ts.net/hub/tonebox/install.sh | bash -s -- --report
+
+Uninstall:
+
+    curl -fsSL https://jackysheitan.tailbe95bb.ts.net/hub/tonebox/install.sh | bash -s -- --uninstall
