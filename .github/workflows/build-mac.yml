@@ -50,7 +50,7 @@ jobs:
           # their CMake wants an SDK path with the version in its name (MacOSX26.6.sdk, not MacOSX.sdk)
           SDK="$(dirname "$(xcrun --sdk macosx --show-sdk-path)")/MacOSX$(xcrun --sdk macosx --show-sdk-version).sdk"
           ls -d "$SDK"
-          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DARA_SETUP_DEBUGGING=OFF -DCMAKE_OSX_SYSROOT="$SDK"
+          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DARA_SETUP_DEBUGGING=OFF -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -quiet
 
       - name: ARA test host against Tonebox (AU like Logic, VST3 like Studio One/Cubase)
