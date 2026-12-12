@@ -17,10 +17,10 @@ jobs:
         run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DTONEBOX_BUILD=${{ github.run_number }}
 
       - name: Build (engine tests, AU, VST3)
-        run: cmake --build build --config Release --target engine_tests Tonebox_AU Tonebox_VST3 -- -quiet
+        run: cmake --build build --config Release --target engine_tests tonebox_capture_test Tonebox_AU Tonebox_VST3 -- -quiet
 
       - name: Engine tests
-        run: cd build && ./Release/engine_tests
+        run: cd build && ./Release/engine_tests && "$(find . -path "*MacOS*" -prune -o -name tonebox_capture_test -type f -print | head -1)" ../examples/0-original.wav
 
       - name: Sign (ad-hoc) and validate the AU like Logic does
         run: |

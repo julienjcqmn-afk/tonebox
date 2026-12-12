@@ -47,10 +47,15 @@ if(TONEBOX_PLUGIN)
     ARA_TRANSFORMATION_FLAGS "kARAPlaybackTransformationTimestretch"
     NEEDS_MIDI_INPUT FALSE NEEDS_MIDI_OUTPUT FALSE IS_SYNTH FALSE
     COPY_PLUGIN_AFTER_BUILD FALSE)
-  target_sources(Tonebox PRIVATE plugin/ARAPlugin.cpp plugin/Session.cpp plugin/Editor.cpp)
+  target_sources(Tonebox PRIVATE plugin/ARAPlugin.cpp plugin/Session.cpp plugin/Editor.cpp plugin/Capture.cpp)
   target_compile_definitions(Tonebox PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
   target_link_libraries(Tonebox PRIVATE tonebox_engine juce::juce_audio_utils juce::juce_audio_formats
     PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+  juce_add_console_app(tonebox_capture_test PRODUCT_NAME "tonebox_capture_test")
+  target_sources(tonebox_capture_test PRIVATE tools/capture_test.cpp plugin/Session.cpp plugin/Capture.cpp)
+  target_compile_definitions(tonebox_capture_test PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1)
+  target_link_libraries(tonebox_capture_test PRIVATE tonebox_engine juce::juce_events juce::juce_audio_basics)
 
   juce_add_console_app(tonebox_snapshot PRODUCT_NAME "tonebox_snapshot")
   target_sources(tonebox_snapshot PRIVATE tools/snapshot.cpp plugin/Session.cpp plugin/Editor.cpp)

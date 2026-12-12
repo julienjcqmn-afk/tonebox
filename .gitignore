@@ -1,2 +1,3 @@
 build/
 examples/*.wav
+!examples/0-original.wav

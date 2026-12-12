@@ -6,6 +6,7 @@
 #include "Editor.h"
 #include "Session.h"
 #include "Log.h"
+#include "Capture.h"
 
 using namespace juce;
 
@@ -128,29 +129,40 @@ class ToneboxDocumentController final : public ARADocumentControllerSpecialisati
 };
 
 // ---------- processor + editor ----------
-class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAExtension {
+class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAExtension, private Timer {
  public:
   ToneboxProcessor()
       : AudioProcessor(BusesProperties().withInput("Input", AudioChannelSet::stereo(), true)
                                         .withOutput("Output", AudioChannelSet::stereo(), true)) {
     tbLog("plugin instance created (Tonebox build " __DATE__ " " __TIME__ ")");
+    startTimerHz(10);  // collects finished takes (record-first mode)
   }
+  ~ToneboxProcessor() override { stopTimer(); }
   const String getName() const override { return "Tonebox"; }
   void prepareToPlay(double sr, int block) override {
     tbLog(String("prepareToPlay ") + String(sr) + " Hz, host: " + PluginHostType().getHostDescription() + ", format: "
           + getWrapperTypeDescription(wrapperType) + ", ARA bound: " + (isBoundToARA() ? "yes" : "no")
           + ", playback role: " + (isPlaybackRenderer() ? "yes" : "no") + ", editor role: " + (isEditorView() ? "yes" : "no"));
-    prepareToPlayForARA(sr, block, getMainBusNumOutputChannels(), getProcessingPrecision()); }
+    sampleRate.store(sr);
+    prepareToPlayForARA(sr, block, getMainBusNumOutputChannels(), getProcessingPrecision());
+  }
   void releaseResources() override { releaseResourcesForARA(); }
   bool isBusesLayoutSupported(const BusesLayout& l) const override {
     auto o = l.getMainOutputChannelSet(); return (o == AudioChannelSet::mono() || o == AudioChannelSet::stereo()) && l.getMainInputChannelSet() == o;
   }
   void processBlock(AudioBuffer<float>& buffer, MidiBuffer& midi) override {
     ScopedNoDenormals nd;
+    bool isPlaying = false; int64 songSample = 0;
     if (auto* ph = getPlayHead()) if (auto p = ph->getPosition()) {
-      songSeconds.store(p->getTimeInSeconds().orFallback(-1)); playing.store(p->getIsPlaying());
+      songSeconds.store(p->getTimeInSeconds().orFallback(-1)); isPlaying = p->getIsPlaying(); playing.store(isPlaying);
+      songSample = p->getTimeInSamples().orFallback(0);
     }
-    if (!processBlockForARA(buffer, isRealtime(), getPlayHead())) processBlockBypassed(buffer, midi);
+    if (isBoundToARA()) {
+      if (!processBlockForARA(buffer, isRealtime(), getPlayHead())) processBlockBypassed(buffer, midi);
+      return;
+    }
+    for (int c = getTotalNumInputChannels(); c < buffer.getNumChannels(); ++c) buffer.clear(c, 0, buffer.getNumSamples());
+    capture.process(buffer, isPlaying, songSample, sampleRate.load(), session);  // record-first mode
   }
   using AudioProcessor::processBlock;
   double getTailLengthSeconds() const override {
@@ -163,13 +175,48 @@ class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAEx
   void setCurrentProgram(int) override {}
   const String getProgramName(int) override { return {}; }
   void changeProgramName(int, const String&) override {}
-  void getStateInformation(MemoryBlock&) override {}   // edits live in the ARA document (host project)
-  void setStateInformation(const void*, int) override {}
+
+  // ARA mode: edits live in the ARA document. Record-first mode: the take + edits are saved here.
+  void getStateInformation(MemoryBlock& out) override {
+    std::lock_guard<std::mutex> l(takeMutex);
+    if (take) out = saveTakeState(*take, capture.playbackStart(), session.editsToJson());
+  }
+  void setStateInformation(const void* data, int size) override {
+    Audio a; int64 start = 0; String json;
+    if (!loadTakeState(data, size, a, start, json)) { if (size > 0) tbLog("saved take could not be read"); return; }
+    tbLog("restored take: " + String(a.samples.size()) + " samples");
+    useTake(std::move(a), start);
+    session.setEditsFromJson(json);
+  }
   bool hasEditor() const override { return true; }
   AudioProcessorEditor* createEditor() override;
 
+  bool hasTake() const { std::lock_guard<std::mutex> l(takeMutex); return take != nullptr; }
+  double takeSeconds() const { std::lock_guard<std::mutex> l(takeMutex); return take ? double(take->samples.size()) / take->sample_rate : 0; }
+
   std::atomic<double> songSeconds{-1};
   std::atomic<bool> playing{false};
+  std::atomic<double> sampleRate{44100};
+  Session session;
+  Capture capture;
+  static constexpr double maxTakeSeconds = 8 * 60;
+
+ private:
+  void timerCallback() override {
+    Audio a; int64 start = 0;
+    if (!capture.takeFinished(a, start)) return;
+    if (a.samples.size() < size_t(a.sample_rate / 2)) { tbLog("take too short, ignored"); return; }
+    tbLog("take recorded: " + String(a.samples.size()) + " samples from song sample " + String(start));
+    session.setEdits({});
+    useTake(std::move(a), start);
+  }
+  void useTake(Audio a, int64 start) {
+    { std::lock_guard<std::mutex> l(takeMutex); take = std::make_shared<const Audio>(a); }
+    capture.setPlayback(start);
+    session.setAudio(std::move(a));
+  }
+  mutable std::mutex takeMutex;
+  std::shared_ptr<const Audio> take;
 };
 
 class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEditorARAExtension,
@@ -183,6 +230,20 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
       if (!region) showFirstRegionInDocument(*view);
     }
     tbLog(String("editor opened, ARA view: ") + (isARAEditorView() ? "yes" : "no") + ", region shown: " + (region ? "yes" : "no"));
+    if (!isARAEditorView()) {  // record-first mode (Ableton Live, or any host without ARA)
+      recordButton.onClick = [this] {
+        if (proc.capture.mode() == Capture::Mode::idle || proc.capture.mode() == Capture::Mode::done) {
+          proc.capture.arm(proc.sampleRate.load(), ToneboxProcessor::maxTakeSeconds);
+        } else proc.capture.stop();
+        updateRecordUi();
+      };
+      recordButton.setColour(TextButton::buttonColourId, Colour(0xff2a2e37));
+      infoLabel.setColour(Label::textColourId, Colour(0xffc9ced8));
+      addAndMakeVisible(recordButton); addAndMakeVisible(infoLabel);
+      recordEditor = std::make_unique<EditorComponent>(proc.session);
+      addChildComponent(*recordEditor);
+      updateRecordUi();
+    }
     setResizable(true, false); setResizeLimits(700, 400, 4000, 2400);
     setSize(1100, 620); startTimerHz(30);
   }
@@ -191,13 +252,29 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
   void paint(Graphics& g) override {
     g.fillAll(Colour(0xff15171c));
     if (editor) return;
+    if (recordEditor) {
+      if (recordEditor->isVisible()) return;
+      g.setColour(Colour(0xffc9ced8)); g.setFont(FontOptions(16.0f));
+      g.drawFittedText("1. Put Tonebox on your vocal track.\n2. Press Record above.\n3. Play the song (or the part you want to tune).\n"
+                       "4. Stop the song: the notes appear here and you can edit them.\n\n"
+                       "Tonebox then plays the edited vocal at the same place in the song. Max 8 minutes per take.",
+                       getLocalBounds().withTrimmedTop(44).reduced(40), Justification::centred, 8);
+      return;
+    }
     g.setColour(Colour(0xffc9ced8)); g.setFont(FontOptions(16.0f));
     g.drawFittedText(isARAEditorView() ? "Select a region in Logic to edit it with Tonebox."
                                        : "Tonebox works through ARA. In Logic Pro, choose Tonebox as an ARA plugin\n"
                                          "on an audio track (it appears in the region's ARA menu).",
                      getLocalBounds().reduced(30), Justification::centred, 3);
   }
-  void resized() override { if (editor) editor->setBounds(getLocalBounds()); }
+  void resized() override {
+    if (editor) editor->setBounds(getLocalBounds());
+    if (recordEditor) {
+      auto r = getLocalBounds(); auto bar = r.removeFromTop(44).reduced(8, 6);
+      recordButton.setBounds(bar.removeFromLeft(120)); bar.removeFromLeft(12); infoLabel.setBounds(bar);
+      recordEditor->setBounds(r);
+    }
+  }
 
  private:
   // nothing selected yet: show the first Tonebox region of the project rather than an empty window
@@ -236,7 +313,33 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
     if (m != currentMod) return;
     detach(); currentMod->removeListener(this); editor.reset(); currentMod = nullptr; repaint();
   }
+  static String mmss(double sec) { const int t = int(sec); return String(t / 60) + ":" + String(t % 60).paddedLeft('0', 2); }
+  void updateRecordUi() {
+    const auto m = proc.capture.mode();
+    String info;
+    if (m == Capture::Mode::armed) { recordButton.setButtonText("Cancel"); info = "Ready: start playback in your song, recording starts with it."; }
+    else if (m == Capture::Mode::recording) { recordButton.setButtonText("Stop"); info = "Recording " + mmss(proc.capture.recordedSeconds()) + "  (stop the song or press Stop)"; }
+    else {
+      recordButton.setButtonText(proc.hasTake() ? "Record again" : "Record");
+      if (proc.hasTake()) {
+        const double sr = proc.sampleRate.load();
+        info = "Take: " + mmss(proc.takeSeconds()) + " long, starts at " + mmss(double(proc.capture.playbackStart()) / sr) + " in the song.";
+        if (proc.session.state() == Session::State::ready && proc.session.analysis() && proc.session.analysis()->sample_rate != int(std::lround(sr)))
+          info += "  The project sample rate changed: playback is off until you record again.";
+      } else info = "Press Record, then play your song.";
+    }
+    recordButton.setColour(TextButton::buttonColourId, m == Capture::Mode::recording ? Colour(0xffc0392b) : m == Capture::Mode::armed ? Colour(0xff8a5a00) : Colour(0xff2a2e37));
+    infoLabel.setText(info, dontSendNotification);
+    const bool show = proc.hasTake() && m != Capture::Mode::recording;
+    if (recordEditor->isVisible() != show) { recordEditor->setVisible(show); repaint(); }
+  }
   void timerCallback() override {
+    if (recordEditor) {
+      updateRecordUi();
+      const double song = proc.songSeconds.load();
+      recordEditor->setPlayhead(song < 0 ? -1 : song - double(proc.capture.playbackStart()) / proc.sampleRate.load());
+      return;
+    }
     if (!editor || !region) return;
     double song = proc.songSeconds.load();
     // song time -> time inside the clip being shown
@@ -246,6 +349,9 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
 
   ToneboxProcessor& proc;
   std::unique_ptr<EditorComponent> editor;
+  std::unique_ptr<EditorComponent> recordEditor;  // record-first mode only
+  TextButton recordButton{"Record"};
+  Label infoLabel;
   ToneboxModification* currentMod = nullptr;
   ARAPlaybackRegion* region = nullptr;
 };
