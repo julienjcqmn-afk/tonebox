@@ -10,7 +10,7 @@ OUT="$HOME/projects/hub/site/tonebox"
 publish() {
   local wf=$1 art=$2 file=$3 inside=$4 vfile=$5 rfile=$6 RUN NUM
   read -r RUN NUM < <("$GH" run list -R "$REPO" -w "$wf" -s success -L 1 --json databaseId,number -q '.[0] | "\(.databaseId) \(.number)"')
-  [ -n "${RUN:-}" ] || return 0
+  [ -n "${RUN:-}" ] && [ "$RUN" != null ] || return 0  # no successful build yet
   [ "$(cat "$OUT/$rfile" 2>/dev/null)" = "$RUN" ] && return 0
   local TMP; TMP=$(mktemp -d)
   "$GH" run download "$RUN" -R "$REPO" -n "$art" -D "$TMP"
