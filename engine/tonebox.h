@@ -120,7 +120,9 @@ struct VoiceParams {
 };
 extern VoiceParams voice_params;
 std::vector<Note> detect_voice_notes(const Analysis& a);
-std::vector<Note> detect_chord_notes(const Analysis& a);
+// hold: let sounding notes continue under louder ones (off for the quick "is this chords?" check,
+// where a solo voice's overtones would otherwise look like several notes)
+std::vector<Note> detect_chord_notes(const Analysis& a, bool hold = true);
 void fill_stats(const Analysis& a, Note& n);
 Audio render_voice(const Analysis& a, const std::vector<Note>& notes, const Edits& edits);
 Audio render_chords(const Analysis& a, const std::vector<Note>& notes, const Edits& edits);

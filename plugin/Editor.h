@@ -4,6 +4,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <set>
 #include "Session.h"
+#include "../engine/grid.h"
 
 namespace tonebox {
 
@@ -12,6 +13,7 @@ class PianoRoll : public juce::Component {
   explicit PianoRoll(Session& s);
   void refresh();                         // notes/analysis changed
   void setPlayhead(double seconds);       // -1 = hidden
+  void setGrid(const Grid& g) { if (g != grid_) { grid_ = g; repaint(); } }  // the project's bars and beats
   std::set<int> selection() const { return selected_; }
   void setSelection(std::set<int> s) { selected_ = std::move(s); repaint(); if (onSelection) onSelection(); }
   void fitToContent();
@@ -42,6 +44,7 @@ class PianoRoll : public juce::Component {
   Edits edits_;
   std::set<int> selected_;
   double t0_ = 0, t1_ = 4, p0_ = 48, p1_ = 72, playhead_ = -1;
+  Grid grid_;
 
   enum class Drag { none, move, stretch, marquee } drag_ = Drag::none;
   juce::Point<float> dragStart_; juce::Rectangle<float> marquee_;
@@ -56,6 +59,7 @@ class EditorComponent : public juce::Component, private juce::Timer {
   void resized() override;
   void paint(juce::Graphics&) override;
   void setPlayhead(double seconds) { roll_.setPlayhead(seconds); }
+  void setGrid(const Grid& g);  // bars and beats of the host project (empty: a seconds ruler)
   PianoRoll& roll() { return roll_; }
 
  private:
@@ -67,11 +71,12 @@ class EditorComponent : public juce::Component, private juce::Timer {
   Session& session_;
   PianoRoll roll_;
   juce::Label title_, status_, selectionInfo_;
-  juce::Slider drift_, vibrato_, formant_, gain_, amount_;
-  juce::Label driftL_, vibratoL_, formantL_, gainL_, amountL_, tuneL_;
+  juce::Slider drift_, vibrato_, formant_, gain_, amount_, smooth_;
+  juce::Label driftL_, vibratoL_, formantL_, gainL_, amountL_, tuneL_, smoothL_;
   juce::TextButton snap_{"Snap to semitone"}, reset_{"Reset notes"}, tune_{"Tune all notes"};
   juce::ComboBox key_, scale_, mode_;
   juce::Label modeL_;
+  juce::String gridInfo_;
   juce::LookAndFeel_V4 laf_;
 };
 

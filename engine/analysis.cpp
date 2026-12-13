@@ -37,22 +37,85 @@ static std::vector<double> pitch_marks(const std::vector<double>& x, int fs, con
     return fr - double(i) < 0.5 ? a : b;
   };
   const double unvoiced_step = fs * 0.005;
+  // Each new mark is placed where the waveform best repeats the previous cycle (cross-correlation,
+  // refined between samples), so marks sit on the same point of every cycle: what keeps the
+  // re-built note smooth. Only the first mark of a voiced stretch is found from the waveform peak.
+  auto correlate = [&](double from, long lag, long half) {
+    double xy = 0, xx = 0, yy = 0;
+    const long c = long(std::lround(from));
+    for (long i = -half; i <= half; ++i) {
+      const long p0 = c + i, p1 = c + lag + i;
+      if (p0 < 0 || p1 < 0 || p0 >= n || p1 >= n) continue;
+      const double u = x[size_t(p0)], v = x[size_t(p1)];
+      xy += u * v; xx += u * u; yy += v * v;
+    }
+    return xx > 0 && yy > 0 ? xy / std::sqrt(xx * yy) : 0.0;
+  };
   double p = 0; bool prev_voiced = false;
+  std::vector<double> period;  // per mark: the cycle length (0 = unvoiced)
   while (p < n) {
     double f = f0_at(p);
     if (f > 0) {
       const double T = fs / f;
-      double guess = prev_voiced ? p : p;  // first voiced mark: find the peak in the coming period
-      long lo = long(guess - (prev_voiced ? 0.2 * T : 0)), hi = long(guess + (prev_voiced ? 0.2 * T : T));
-      lo = std::max(0L, lo); hi = std::min(n - 1, hi);
-      long best = lo; for (long k = lo; k <= hi; ++k) if (x[size_t(k)] > x[size_t(best)]) best = k;
-      double m = double(best);
-      if (!marks.empty() && m <= marks.back() + 0.5 * T) m = marks.back() + T;  // keep moving forward
+      double m;
+      period.push_back(T);
+      if (prev_voiced && !marks.empty()) {
+        const double last = marks.back();
+        const long lo = std::max(2L, long(std::floor(0.8 * T))), hi = long(std::ceil(1.2 * T)), half = long(T * 0.75);
+        long best = long(std::lround(T)); double bc = -2;
+        std::vector<double> cc(size_t(hi - lo + 1));
+        for (long L = lo; L <= hi; ++L) { cc[size_t(L - lo)] = correlate(last, L, half); if (cc[size_t(L - lo)] > bc) { bc = cc[size_t(L - lo)]; best = L; } }
+        double frac = 0;
+        if (best > lo && best < hi) {
+          const double l = cc[size_t(best - 1 - lo)], c = cc[size_t(best - lo)], r = cc[size_t(best + 1 - lo)], den = l - 2 * c + r;
+          if (den < 0) frac = std::clamp(0.5 * (l - r) / den, -0.5, 0.5);
+        }
+        m = bc > 0.5 ? last + double(best) + frac : last + T;  // no clear repeat (noisy): one period on
+      } else {  // first voiced mark: the biggest peak in the coming period
+        const long lo = std::max(0L, long(p)), hi = std::min(n - 1, long(p + T));
+        long best = lo; for (long k = lo; k <= hi; ++k) if (x[size_t(k)] > x[size_t(best)]) best = k;
+        m = double(best);
+        if (!marks.empty() && m <= marks.back() + 0.5 * T) m = marks.back() + T;
+      }
       marks.push_back(m); p = m + T; prev_voiced = true;
+      // the next step starts from the mark itself, not from p (p only decides voiced/unvoiced)
     } else {
-      marks.push_back(p); p += unvoiced_step; prev_voiced = false;
+      marks.push_back(p); period.push_back(0); p += unvoiced_step; prev_voiced = false;
     }
   }
+  // Grains must be centred on the voice's pulse (the loudest point of each cycle) for the formant and
+  // level to come out right. Per voiced stretch: where is the pulse relative to each mark? Smooth that
+  // over ~11 cycles and move the marks by it: centred on the pulse, still evenly spaced.
+  for (size_t i = 0; i < marks.size();) {
+    if (period[i] <= 0) { ++i; continue; }
+    size_t j = i; while (j < marks.size() && period[j] > 0) ++j;  // voiced run [i, j)
+    std::vector<double> off(j - i, 0.0);
+    for (size_t k = i; k < j; ++k) {
+      const double T = period[k];
+      const long lo = std::max(0L, long(std::floor(marks[k] - 0.5 * T))), hi = std::min(n - 1, long(std::ceil(marks[k] + 0.5 * T)));
+      long best = lo; for (long q = lo; q <= hi; ++q) if (x[size_t(q)] > x[size_t(best)]) best = q;
+      double d = double(best) - marks[k];
+      off[k - i] = d;
+    }
+    // circular-safe smoothing is not needed: offsets stay within +-T/2 and change slowly; a median
+    // over 11 cycles ignores the odd jump between two similar peaks
+    std::vector<double> sm(off.size());
+    for (size_t k = 0; k < off.size(); ++k) {
+      std::vector<double> w;
+      for (long q = long(k) - 5; q <= long(k) + 5; ++q) if (q >= 0 && q < long(off.size())) w.push_back(off[size_t(q)]);
+      std::nth_element(w.begin(), w.begin() + long(w.size() / 2), w.end());
+      sm[k] = w[w.size() / 2];
+    }
+    // smooth the median once more (3-cycle average) so consecutive marks never jump
+    for (size_t k = i; k < j; ++k) {
+      double a = 0; int c = 0;
+      for (long q = long(k - i) - 1; q <= long(k - i) + 1; ++q) if (q >= 0 && q < long(sm.size())) { a += sm[size_t(q)]; ++c; }
+      marks[k] += a / c;
+    }
+    i = j;
+  }
+  // keep them strictly increasing (a shifted mark can't pass a neighbouring unvoiced one)
+  for (size_t k = 1; k < marks.size(); ++k) if (marks[k] <= marks[k - 1] + 1) marks[k] = marks[k - 1] + 1;
   return marks;
 }
 
@@ -78,7 +141,8 @@ Analysis analyze(const Audio& audio, const AnalyzeOptions& opt) {
     Analysis c; c.mode = Mode::chords; c.sample_rate = audio.sample_rate; c.source = audio;
     c.frame_period_ms = 1000.0 * 512 / audio.sample_rate * (audio.sample_rate > 60000 ? 2 : 1);  // ~11.6 ms
     compute_energy(c);
-    c.chord_notes = detail::detect_chord_notes(c);
+    // automatic: decide on notes found without holding; the chords analysis itself then holds
+    c.chord_notes = detail::detect_chord_notes(c, opt.mode == Mode::chords);
     // count how many notes sound per frame; a note at a whole multiple of another one's pitch
     // (octave, octave + fifth...) is left out here: a single voice's harmonics can look like that
     std::vector<int> count(c.frames() + 1, 0);
@@ -97,7 +161,8 @@ Analysis analyze(const Audio& audio, const AnalyzeOptions& opt) {
     }
     long one = 0, many = 0; for (int k : count) { if (k >= 1) ++one; if (k >= 2) ++many; }
     c.polyphony = one ? double(many) / double(one) : 0;
-    if (opt.mode == Mode::chords || c.polyphony > 0.3) return c;
+    if (opt.mode == Mode::chords) return c;
+    if (c.polyphony > 0.3) { c.chord_notes = detail::detect_chord_notes(c); return c; }
     a.polyphony = c.polyphony;
   }
 

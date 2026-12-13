@@ -13,6 +13,8 @@ int main(int argc, char** argv) {
   tonebox::EditorComponent editor(session);
   editor.setSize(1100, 620);
   editor.roll().refresh();
+  // a project at 96 BPM 4/4 with the clip starting at bar 3 (5 s into the song)
+  editor.setGrid(tonebox::make_grid({{0, 0}, {0.625, 1}}, {{4, 4, 0}}, 5.0, session.analysis()->source.seconds()));
   // demo edits: note 3 up 2 semitones, note 5 straightened + selected
   auto e = session.edits(); e.notes[3].pitch_shift = 2; e.notes[5].drift = 0; e.notes[5].vibrato = 0; session.setEdits(e);
   editor.roll().refresh(); editor.roll().setSelection({5}); editor.setPlayhead(1.5);

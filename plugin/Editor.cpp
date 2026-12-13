@@ -86,12 +86,36 @@ void PianoRoll::paint(juce::Graphics& g) {
                  juce::Justification::centredRight);
     }
   }
-  // seconds grid
   g.setFont(10.0f);
-  double step = (t1_ - t0_) > 20 ? 5 : (t1_ - t0_) > 6 ? 1 : 0.5;
-  for (double s = std::ceil(t0_ / step) * step; s <= t1_; s += step) {
-    float x = xOf(s); g.setColour(grid); g.drawVerticalLine(int(x), 0, float(getHeight()));
-    g.setColour(dim); g.drawText(juce::String(s, step < 1 ? 1 : 0) + "s", int(x) + 3, 2, 40, 12, juce::Justification::left);
+  if (!grid_.empty()) {
+    // the project's bars and beats: beats faint, bars stronger with their number on top. Zoomed out,
+    // beats are left out and only every 2nd/4th/... bar is numbered so it stays readable.
+    double beat_px = 1e9, bar_px = 1e9;
+    for (size_t i = 1; i < grid_.lines.size(); ++i) {
+      const double px = (grid_.lines[i].t - grid_.lines[i - 1].t) / (t1_ - t0_) * (getWidth() - keyboardWidth);
+      beat_px = std::min(beat_px, px);
+    }
+    { double last = -1; for (auto& l : grid_.lines) if (l.bar) {
+        if (last >= 0) bar_px = std::min(bar_px, (l.t - last) / (t1_ - t0_) * (getWidth() - keyboardWidth));
+        last = l.t; } }
+    int every = 1; while (every < 256 && bar_px * every < 28) every *= 2;
+    const juce::Colour beatC = juce::Colour(0xff2a2f38), barC = juce::Colour(0xff4a5260);
+    for (auto& l : grid_.lines) {
+      if (l.t < t0_ - 1e-9 || l.t > t1_ + 1e-9) continue;
+      const float x = xOf(l.t);
+      if (!l.bar) { if (beat_px >= 7) { g.setColour(beatC); g.drawVerticalLine(int(x), 14, float(getHeight())); } continue; }
+      const bool labelled = ((l.number - 1) % every + every) % every == 0;
+      if (!labelled && bar_px < 5) continue;
+      g.setColour(barC); g.drawVerticalLine(int(x), 0, float(getHeight()));
+      if (labelled) { g.setColour(text); g.setFont(juce::FontOptions(11.5f, juce::Font::bold)); g.drawText(juce::String(l.number), int(x) + 4, 2, 40, 13, juce::Justification::left); }
+    }
+    g.setFont(10.0f);
+  } else {  // no tempo from the host: seconds
+    double step = (t1_ - t0_) > 20 ? 5 : (t1_ - t0_) > 6 ? 1 : 0.5;
+    for (double s = std::ceil(t0_ / step) * step; s <= t1_; s += step) {
+      float x = xOf(s); g.setColour(grid); g.drawVerticalLine(int(x), 0, float(getHeight()));
+      g.setColour(dim); g.drawText(juce::String(s, step < 1 ? 1 : 0) + "s", int(x) + 3, 2, 40, 12, juce::Justification::left);
+    }
   }
   if (!analysis_) {
     g.setColour(dim); g.setFont(15.0f);
@@ -254,6 +278,11 @@ bool PianoRoll::keyPressed(const juce::KeyPress& k) {
 }
 
 // ======================= EditorComponent =======================
+// Smoothness knob (0..100 %) <-> how long a moved note glides into its new pitch: 20 ms (snappy,
+// robotic) to 250 ms (gentle), even steps to the ear (exponential)
+static double smoothToMs(double v) { return 20.0 * std::pow(250.0 / 20.0, v / 100.0); }
+static double msToSmooth(double ms) { return std::clamp(100.0 * std::log(ms / 20.0) / std::log(250.0 / 20.0), 0.0, 100.0); }
+
 static void setupSlider(juce::Slider& s, juce::Label& l, const juce::String& name, double lo, double hi, double step,
                         const juce::String& suffix, juce::Component& parent) {
   s.setSliderStyle(juce::Slider::LinearHorizontal); s.setTextBoxStyle(juce::Slider::TextBoxRight, false, 64, 20);
@@ -277,6 +306,11 @@ EditorComponent::EditorComponent(Session& s) : session_(s), roll_(s) {
   setupSlider(gain_, gainL_, "Volume", -24, 12, 0.1, " dB", *this);
   setupSlider(amount_, amountL_, "Tuning amount", 0, 100, 1, " %", *this);
   amount_.setValue(100, juce::dontSendNotification);
+  setupSlider(smooth_, smoothL_, "Smoothness (all notes)", 0, 100, 1, " %", *this);
+  smooth_.setValue(msToSmooth(60), juce::dontSendNotification);
+  smooth_.setTooltip("How gently moved notes glide into their new pitch: low = snappy, high = gentle (like a slow retune speed)");
+  smooth_.onValueChange = [this] { roll_.liveEdits().transition_ms = smoothToMs(smooth_.getValue()); };
+  smooth_.onDragEnd = [this] { commit(); };
   drift_.onValueChange = [this] { applyToSelection([v = drift_.getValue() / 100](NoteEdit& e) { e.drift = v; }); };
   vibrato_.onValueChange = [this] { applyToSelection([v = vibrato_.getValue() / 100](NoteEdit& e) { e.vibrato = v; }); };
   formant_.onValueChange = [this] { applyToSelection([v = formant_.getValue()](NoteEdit& e) { e.formant = v; }); };
@@ -348,12 +382,18 @@ void EditorComponent::updatePanel() {
   auto an = session_.analysis();
   if (an && an->mode == Mode::chords) formant_.setEnabled(false);  // formant edits are voice-only
   { const Mode m = session_.edits().analysis_mode; mode_.setSelectedId(m == Mode::chords ? 3 : m == Mode::voice ? 2 : 1, juce::dontSendNotification); }
+  if (!smooth_.isMouseButtonDown()) smooth_.setValue(msToSmooth(session_.edits().transition_ms), juce::dontSendNotification);
   if (any) {
     NoteEdit e = roll_.liveEdits().notes.count(*sel.begin()) ? roll_.liveEdits().notes[*sel.begin()] : NoteEdit{};
     drift_.setValue(e.drift * 100, juce::dontSendNotification); vibrato_.setValue(e.vibrato * 100, juce::dontSendNotification);
     formant_.setValue(e.formant, juce::dontSendNotification); gain_.setValue(e.gain_db, juce::dontSendNotification);
     selectionInfo_.setText(juce::String(int(sel.size())) + (sel.size() == 1 ? " note selected" : " notes selected"), juce::dontSendNotification);
   } else selectionInfo_.setText("Click a note to edit it", juce::dontSendNotification);
+}
+
+void EditorComponent::setGrid(const Grid& g) {
+  roll_.setGrid(g);
+  gridInfo_ = g.empty() ? juce::String() : juce::String(int(std::lround(g.bpm))) + " BPM " + juce::String(g.numerator) + "/" + juce::String(g.denominator);
 }
 
 void EditorComponent::timerCallback() {
@@ -366,7 +406,8 @@ void EditorComponent::timerCallback() {
       auto an = session_.analysis();
       s = session_.renderPending() ? juce::String("Rendering...")
                                    : juce::String(int(session_.notes().size())) + " notes" + (an ? (an->mode == Mode::chords ? ", chords" : ", voice") : "")
-                                     + (an && an->source.channel_count() > 1 ? ", stereo" : "");
+                                     + (an && an->source.channel_count() > 1 ? ", stereo" : "")
+                                     + (gridInfo_.isEmpty() ? juce::String() : ", " + gridInfo_);
       break;
     }
   }
@@ -391,7 +432,8 @@ void EditorComponent::resized() {
   row = side.removeFromTop(26); key_.setBounds(row.removeFromLeft(70)); row.removeFromLeft(6); scale_.setBounds(row);
   side.removeFromTop(6); amountL_.setBounds(side.removeFromTop(18)); amount_.setBounds(side.removeFromTop(26));
   side.removeFromTop(8); tune_.setBounds(side.removeFromTop(30));
-  side.removeFromTop(16); modeL_.setBounds(side.removeFromTop(18)); mode_.setBounds(side.removeFromTop(26));
+  side.removeFromTop(12); smoothL_.setBounds(side.removeFromTop(18)); smooth_.setBounds(side.removeFromTop(26));
+  side.removeFromTop(12); modeL_.setBounds(side.removeFromTop(18)); mode_.setBounds(side.removeFromTop(26));
 }
 
 }  // namespace tonebox

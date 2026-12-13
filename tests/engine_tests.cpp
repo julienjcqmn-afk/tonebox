@@ -7,6 +7,7 @@
 #include <random>
 #include <stdexcept>
 #include "../engine/tonebox.h"
+#include "../engine/grid.h"
 
 using namespace tonebox;
 static int failures = 0;
@@ -197,6 +198,20 @@ int main() {
     NoteEdit e; e.pitch_shift = 1; e.drift = 0; auto r = edit_and_reanalyze(a, notes, 2, e); const Note* n = note_at(r.notes, r.an, 0.95);
     check(n && std::fabs(n->pitch - (notes[1].pitch + 1)) < 0.2, "moved + straightened note lands on its new pitch", n ? n->pitch : 0, notes[1].pitch + 1); }
 
+  { // Smoothness: the glide into a moved note's new pitch is quick at 20 ms and gentle at 250 ms, and the
+    // note still reaches its new pitch even when the glide asked for is longer than the note (1 s on 0.4 s)
+    auto shift_at = [&](double ms, double t) {
+      NoteEdit e; e.pitch_shift = 3; Edits ed; ed.notes[3] = e; ed.transition_ms = ms;
+      Audio r = render(a, notes, ed); Analysis ra = analyze(r, {Mode::voice});
+      const size_t f = size_t(t / ra.frame_seconds());
+      return ra.f0[f] > 0 && a.f0[f] > 0 ? 12 * std::log2(ra.f0[f] / a.f0[f]) : -99.0;
+    };
+    const double quick = shift_at(20, 1.40), gentle = shift_at(250, 1.40), mid_gentle = shift_at(250, 1.55), mid_long = shift_at(1000, 1.55);
+    std::printf("  50 ms into the note: %.2f st (quick), %.2f st (gentle); middle: %.2f (gentle), %.2f (1 s asked)\n", quick, gentle, mid_gentle, mid_long);
+    check(quick > 2.7, "quick setting: at the new pitch 50 ms in", quick, 3);
+    check(gentle < 2.0 && gentle > 0.1, "gentle setting: still gliding 50 ms in", gentle, 1);
+    check(std::fabs(mid_gentle - 3) < 0.15 && std::fabs(mid_long - 3) < 0.15, "both reach the new pitch in the middle, even a too-long glide", mid_long, 3); }
+
   std::printf("Stereo\n");
   { Audio st; st.sample_rate = 44100;
     std::vector<double> L = voice.samples, R(voice.samples.size());
@@ -293,7 +308,62 @@ int main() {
       std::printf("  melody over held chord: %d of 7 melody notes (+ octave-doubled C5: %s), held [%s]\n", found, c5 ? "found" : "missed", list(held).c_str());
       check(man.mode == Mode::chords, "chord + melody analysed in chords mode", man.polyphony, 0.3);
       check(found == 7, "quick quieter melody notes over a held chord all kept", found, 7);
-      check(held == std::vector<double>{60, 64, 67}, "held chord C4 E4 G4 found", double(held.size()), 3); }
+      check(held == std::vector<double>{60, 64, 67}, "held chord C4 E4 G4 found", double(held.size()), 3);
+      int whole = 0; for (const Note& n : mn) if ((n.end - n.start) * man.frame_seconds() > 2.6) ++whole;
+      check(whole == 3, "the held chord notes are each one whole note (not cut in pieces)", whole, 3);
+      check(mn.size() == 10, "nothing else: 3 held + 7 melody notes", double(mn.size()), 10);
+      // the same an octave lower (C3 E3 G3 under C5..): low chords are harder; reported, not required
+      std::vector<Tone> lt = {{0.1, 3.0, 48}, {0.1, 3.0, 52}, {0.1, 3.0, 55}};
+      for (int i = 0; i < 8; ++i) lt.push_back({0.5 + 0.25 * i, 0.5 + 0.25 * i + 0.2, mel[i], 0.35});
+      Audio la = synth_piano(lt, 3.2); Analysis lan = analyze(la, {Mode::chords}); auto ln = detect_notes(lan);
+      int lwhole = 0; for (const Note& n : ln) if ((n.end - n.start) * lan.frame_seconds() > 2.6) ++lwhole;
+      std::printf("  low chord C3 E3 G3 + melody: %zu notes, %d whole held, at 0.4 s [%s], at 2.8 s [%s], auto mode %s\n", ln.size(), lwhole,
+                  list(notes_in(ln, lan, 0.4)).c_str(), list(notes_in(ln, lan, 2.8)).c_str(), mode_name(analyze(la).mode)); }
+  }
+
+  std::printf("Bars and beats grid\n");
+  {
+    auto bars = [](const Grid& g) { std::vector<std::pair<double, int>> v; for (auto& l : g.lines) if (l.bar) v.push_back({l.t, l.number}); return v; };
+    auto near = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+    // 120 BPM 4/4, clip starts at 2 s (= bar 2) and lasts 4 s
+    Grid g = make_grid({{0, 0}, {0.5, 1}}, {{4, 4, 0}}, 2.0, 4.0);
+    auto b = bars(g);
+    check(b.size() == 3 && near(b[0].first, 0) && b[0].second == 2 && near(b[1].first, 2) && b[1].second == 3 && near(b[2].first, 4) && b[2].second == 4,
+          "120 BPM 4/4: bars 2, 3, 4 at 0, 2, 4 s into the clip", double(b.size()), 3);
+    check(g.lines.size() == 9 && near(g.lines[1].t, 0.5) && g.lines[1].beat == 2, "beats every half second", double(g.lines.size()), 9);
+    check(near(g.bpm, 120) && g.numerator == 4 && g.denominator == 4, "label: 120 BPM 4/4", g.bpm, 120);
+    // tempo change: 120 until 4 s (quarter 8), then 60
+    Grid t = make_grid({{0, 0}, {4, 8}, {5, 9}}, {{4, 4, 0}}, 0, 10);
+    auto tb = bars(t);
+    check(tb.size() == 4 && near(tb[2].first, 4) && near(tb[3].first, 8), "tempo change: bar 3 at 4 s, bar 4 at 8 s (60 BPM)", tb.size() > 3 ? tb[3].first : 0, 8);
+    // 4/4 then 3/4 from bar 3 (quarter 8): bars at quarters 0, 4, 8, 11, 14 (120 BPM: 0, 2, 4, 5.5, 7 s)
+    Grid m = make_grid({{0, 0}, {0.5, 1}}, {{4, 4, 0}, {3, 4, 8}}, 0, 7.2);
+    auto mb = bars(m);
+    bool ok = mb.size() == 5;
+    const double want[] = {0, 2, 4, 5.5, 7};
+    for (size_t i = 0; ok && i < 5; ++i) ok = near(mb[i].first, want[i]) && mb[i].second == int(i) + 1;
+    check(ok, "4/4 then 3/4: bars 1-5 at 0, 2, 4, 5.5, 7 s", double(mb.size()), 5);
+    int beats_in_bar4 = 0; for (auto& l : m.lines) if (l.number == 4) ++beats_in_bar4;
+    check(beats_in_bar4 == 3, "a 3/4 bar has 3 beats", beats_in_bar4, 3);
+    // 6/8 at 120 BPM (quarter = 0.5 s): eighth-note beats every 0.25 s, bars every 1.5 s
+    Grid e = make_grid({{0, 0}, {0.5, 1}}, {{6, 8, 0}}, 0, 3.0);
+    auto eb = bars(e);
+    check(eb.size() == 3 && near(eb[1].first, 1.5) && near(e.lines[1].t, 0.25), "6/8: bars every 1.5 s, beats every 0.25 s", eb.size() > 1 ? eb[1].first : 0, 1.5);
+    // clip starting one bar before the song's bar 1 (a pickup): bar 0, then bar 1
+    Grid p = make_grid({{1, 0}, {1.5, 1}}, {{4, 4, 0}}, -1.0, 3.0);
+    auto pb = bars(p);
+    check(pb.size() == 2 && pb[0].second == 0 && near(pb[1].first, 2) && pb[1].second == 1, "a clip starting before bar 1 counts bar 0 then bar 1", pb.size() > 1 ? pb[1].second : -1, 1);
+    // nothing usable from the host: no grid (the seconds ruler stays)
+    check(make_grid({{0, 0}}, {}, 0, 5).empty() && make_grid({{0, 0}, {0, 1}}, {}, 0, 5).empty() && make_grid({{0, 0}, {100, 1}}, {}, 0, 5).empty(),
+          "bad tempo info gives no grid", 0, 0);
+    check(make_grid({{0, 0}, {0.5, 1}}, {}, 0, INFINITY).empty() && make_constant_grid(120, 0, 4, 0, 0, 0, 0, 5).empty()
+          && make_constant_grid(120, 4, 4, NAN, 0, 0, 0, 5).empty(), "endless clip or broken play-head info gives no grid", 0, 0);
+    // record-first mode: only a tempo and the play head position. 100 BPM, at 10 s the play head was at quarter
+    // 16.667 in a bar that started at quarter 16 (bar 5); clip starts at 9.6 s (= quarter 16)
+    Grid c = make_constant_grid(100, 4, 4, 10.0, 10.0 / 0.6, 16.0, 9.6, 3.0);
+    auto cb = bars(c);
+    check(!cb.empty() && near(cb[0].first, 0) && cb[0].second == 5 && cb.size() == 2 && near(cb[1].first, 2.4) && cb[1].second == 6,
+          "play-head tempo only: bar 5 at the clip start, bar 6 at 2.4 s", cb.empty() ? 0 : cb[0].second, 5);
   }
 
   std::printf("Edge cases\n");

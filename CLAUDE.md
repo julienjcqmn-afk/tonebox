@@ -28,4 +28,15 @@
 - Chords limits (2026-12-12): low chords (around C3 and below) are poorly separated at the 4096-point resolution and
   can be heard as lower notes; automatic mode may then call them "voice". A quiet melody note exactly an octave above
   a held chord note is not found. Short faint blips inside held notes are dropped (< 0.3 s, 12 dB under).
+- Bar/beat grid (2026-12-13, user: draw only, no snapping): engine/grid.h (tested in engine_tests). ARA mode reads
+  Logic's tempo entries + bar signatures from the region sequence's musical context (twice a second); record mode
+  uses the play head's bpm/signature/ppq. No tempo info -> seconds ruler.
+- Chords "hold" (2026-12-13): established notes continue under louder ones while their own fundamental sounds
+  (>= 30 % of their peak); not on overtones of sounding notes. Automatic mode decides chords/voice on detection
+  WITHOUT holding (holding made solo voices look polyphonic). Lower-note preference needs an audible fundamental.
+- Voice smoothness (2026-12-13), measured with tools/quality (synthetic ideal + warble on vocadito): edge fades mix
+  original->resynthesis before the pitch glides; glide capped at half the note; marks follow cycles by
+  cross-correlation, then moved onto the pulse (smoothed offset); cubic interpolation; neighbouring cycles blended
+  only when lowering (raising measured better with the nearest cycle). Smoothness slider = Edits.transition_ms
+  20..250 ms. Upward moves still add ~0.5 dB of harmonic wobble (cycle repeats) - known.
 - Known gaps: host sample rate must equal the clip's (no resampling yet); no undo yet.

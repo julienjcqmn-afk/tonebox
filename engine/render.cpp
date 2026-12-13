@@ -81,9 +81,16 @@ Audio detail::render_voice(const Analysis& a, const std::vector<Note>& notes, co
     PitchParts p = split_pitch(a, n);
     // straightening leaves the note's natural attack (first 50 ms) and release (last 30 ms) alone
     const double att = 0.05 / fsec, rel = 0.03 / fsec;
-    for (int f = std::max(0, int(n.start - ramp)); f < std::min(N, int(n.end + ramp)); ++f) {
-      double w = edge_weight(f, n.start, n.end, ramp);
+    // a glide longer than half the note would never reach the new pitch: keep it within the note
+    const double nramp = std::max(1.0, std::min(ramp, 0.5 * (n.end - n.start)));
+    for (int f = std::max(0, int(n.start - nramp)); f < std::min(N, int(n.end + nramp)); ++f) {
+      const double w = edge_weight(f, n.start, n.end, nramp);
       if (w <= 0) continue;
+      // first half of the edge: fade from the original into the (not yet moved) resynthesis, which
+      // is practically identical to it; second half: glide the pitch. So two copies at different
+      // pitches are never mixed (that mix is what sounds phasey/warbly).
+      const double wm = std::min(1.0, 2 * w);
+      double wp = std::clamp(2 * w - 1, 0.0, 1.0); wp = 0.5 - 0.5 * std::cos(M_PI * wp);
       double inner = 0;
       if (f >= n.start && f < n.end) {
         size_t k = size_t(f - n.start);
@@ -91,10 +98,10 @@ Audio detail::render_voice(const Analysis& a, const std::vector<Note>& notes, co
         shape = 0.5 - 0.5 * std::cos(M_PI * shape);
         inner = (e.drift - 1) * p.drift[k] * shape + (e.vibrato - 1) * p.vibrato[k];
       }
-      dpitch[size_t(f)] += w * (e.pitch_shift + inner);
-      dform[size_t(f)] += w * e.formant;
-      dgain[size_t(f)] += w * e.gain_db;
-      touched[size_t(f)] = std::max(touched[size_t(f)], w);
+      dpitch[size_t(f)] += wp * (e.pitch_shift + inner);
+      dform[size_t(f)] += wp * e.formant;
+      dgain[size_t(f)] += wp * e.gain_db;
+      touched[size_t(f)] = std::max(touched[size_t(f)], wm);
     }
   }
   auto at = [&](const std::vector<double>& v, double fr) {
@@ -118,30 +125,50 @@ Audio detail::render_voice(const Analysis& a, const std::vector<Note>& notes, co
     const double fr_out = t_out / spf;
     const double t_in = timing ? tm.to_input(fr_out) * spf : t_out;
     const double fr = t_in / spf;
-    // nearest analysis mark to t_in (marks are sorted; walk from the last one)
+    // the analysis marks around t_in (marks are sorted; walk from the last one)
     while (k + 1 < marks.size() && marks[k + 1] <= t_in) ++k;
-    size_t m = (k + 1 < marks.size() && marks[k + 1] - t_in < t_in - marks[k]) ? k + 1 : k;
-    m = std::clamp<size_t>(m, 1, marks.size() - 2);
-    const double left = std::clamp(marks[m] - marks[m - 1], min_half, max_half);
-    const double right = std::clamp(marks[m + 1] - marks[m], min_half, max_half);
     const bool v = voiced(fr);
     const double r = v ? std::pow(2.0, at(dpitch, fr) / 12) : 1.0;  // pitch ratio
     const double q = std::pow(2.0, at(dform, fr) / 12);             // formant ratio
     const double g = std::pow(10.0, at(dgain, fr) / 20) * (v ? q / r : 1.0);  // keep the level
-    // grain: input [mark - left, mark + right], read q times faster (formant), Hann on each side
-    const long o0 = long(std::ceil(t_out - left / q)), o1 = long(std::floor(t_out + right / q));
-    for (long o = std::max(0L, o0); o <= std::min(out_len - 1, o1); ++o) {
-      const double u = (o - t_out) * q;  // offset in the input
-      const double w = u < 0 ? 0.5 + 0.5 * std::cos(M_PI * u / left) : 0.5 + 0.5 * std::cos(M_PI * u / right);
-      const double src = marks[m] + u; const long s0 = long(std::floor(src));
-      if (s0 < 0 || s0 + 1 >= len) continue;
-      const double fr2 = src - s0;
-      for (int c = 0; c < nch; ++c) {
-        const auto& x = a.source.channel(c);
-        y[size_t(c)][size_t(o)] += g * w * (x[size_t(s0)] + (x[size_t(s0) + 1] - x[size_t(s0)]) * fr2);
+    // Lowering the pitch (fewer, longer cycles than the input has): blend the two cycles around t_in
+    // by where t_in lies between them, so skipping cycles doesn't step. Otherwise, and for noise, the
+    // nearest grain (blending two noise grains would thin them out).
+    size_t ms[2]; double mw[2]; int count = 1;
+    {
+      const size_t k0 = std::clamp<size_t>(k, 1, marks.size() - 2), k1 = std::clamp<size_t>(k + 1, 1, marks.size() - 2);
+      const double span = marks[k1] - marks[k0];
+      const double alpha = span > 0 ? std::clamp((t_in - marks[k0]) / span, 0.0, 1.0) : 0.0;
+      // (measured: blending helps when lowering, where cycles get skipped; when raising, the nearest
+      // cycle measured cleaner)
+      if (v && r < 1 - 1e-9 && k1 != k0 && alpha > 1e-6 && alpha < 1 - 1e-6) { ms[0] = k0; ms[1] = k1; mw[0] = 1 - alpha; mw[1] = alpha; count = 2; }
+      else { ms[0] = alpha < 0.5 ? k0 : k1; mw[0] = 1; }
+    }
+    double step = 0;
+    for (int gi = 0; gi < count; ++gi) {
+      const size_t m = ms[gi];
+      const double left = std::clamp(marks[m] - marks[m - 1], min_half, max_half);
+      const double right = std::clamp(marks[m + 1] - marks[m], min_half, max_half);
+      step += mw[gi] * right;
+      const double gw = g * mw[gi];
+      // grain: input [mark - left, mark + right], read q times faster (formant), Hann on each side
+      const long o0 = long(std::ceil(t_out - left / q)), o1 = long(std::floor(t_out + right / q));
+      for (long o = std::max(0L, o0); o <= std::min(out_len - 1, o1); ++o) {
+        const double u = (o - t_out) * q;  // offset in the input
+        const double w = u < 0 ? 0.5 + 0.5 * std::cos(M_PI * u / left) : 0.5 + 0.5 * std::cos(M_PI * u / right);
+        const double src = marks[m] + u; const long s0 = long(std::floor(src));
+        if (s0 < 1 || s0 + 2 >= len) continue;
+        const double t = src - s0;
+        // cubic (Catmull-Rom) between samples: keeps the highs that straight-line interpolation dulls
+        const double c0 = -0.5 * t * (1 - t) * (1 - t), c1 = 1 - 2.5 * t * t + 1.5 * t * t * t,
+                     c2 = t * (0.5 + 2 * t - 1.5 * t * t), c3 = -0.5 * t * t * (1 - t);
+        for (int c = 0; c < nch; ++c) {
+          const auto& x = a.source.channel(c);
+          y[size_t(c)][size_t(o)] += gw * w * (c0 * x[size_t(s0 - 1)] + c1 * x[size_t(s0)] + c2 * x[size_t(s0 + 1)] + c3 * x[size_t(s0 + 2)]);
+        }
       }
     }
-    t_out += right / r;  // next synthesis mark: one new period later
+    t_out += step / r;  // next synthesis mark: one new period later
   }
 
   Audio out; out.sample_rate = fs;

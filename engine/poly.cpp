@@ -81,7 +81,7 @@ std::vector<double> follow_harmonics(const std::vector<double>& mag, double f0, 
 }  // namespace
 
 // ======================= detection =======================
-std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
+std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes) {
   if (a.sample_rate < 8000 || a.source.samples.empty()) return {};
   const Stft st = stft_for(a);
   const auto& x = a.source.samples;
@@ -110,6 +110,13 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
   std::vector<std::vector<Pick>> picks(static_cast<size_t>(frames));
   std::vector<double> mag(static_cast<size_t>(st.bins)), Y(size_t(st.bins)), pre(size_t(st.bins) + 1), S(cands.size());
   double global_max = 0;
+  // per frame and candidate: how strongly that pitch sounds, before any note is taken out, and only
+  // where its fundamental is really there (0 otherwise). Lets a held note continue under louder ones.
+  std::vector<std::vector<float>> hold(static_cast<size_t>(frames));
+  auto has_fundamental = [&](const Cand& c) {
+    for (int k = c.range[0].first; k <= c.range[0].second; ++k) if (Y[size_t(k)] > 0) return true;
+    return false;
+  };
   for (int f = 0; f < frames; ++f) {
     if (a.energy_db[size_t(f)] < peak_db - 55) continue;
     frame_spectrum(x, long(f) * st.H, win, fft, buf);
@@ -137,6 +144,10 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
         }
         S[c] = s; if (s > bs) { bs = s; best = c; }
       }
+      if (it == 0) {
+        auto& hf = hold[size_t(f)]; hf.assign(cands.size(), 0.0f);
+        for (size_t c = 0; c < cands.size(); ++c) if (has_fundamental(cands[c])) hf[c] = float(S[c]);
+      }
       // Prefer a lower pitch that explains the same peaks: if f0/m (m = 2..6) scores nearly as
       // well, the peaks are its upper harmonics (a high "note" made of a lower note's overtones).
       for (bool lowered = true; lowered;) {
@@ -147,7 +158,9 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
           if (si < 0 || si >= long(cands.size())) continue;
           size_t sb = size_t(si);  // best of the 3 grid points around it
           for (long d = -1; d <= 1; ++d) if (si + d >= 0 && si + d < long(cands.size()) && S[size_t(si + d)] > S[sb]) sb = size_t(si + d);
-          if (S[sb] >= 0.75 * bs) { best = sb; bs = S[sb]; lowered = true; }
+          // ...but only if that lower note can actually be heard (its own fundamental is there):
+          // otherwise it's the shared overtones of a chord (C4 + G4 look like C3's 2nd and 3rd)
+          if (S[sb] >= 0.75 * bs && has_fundamental(cands[sb])) { best = sb; bs = S[sb]; lowered = true; }
         }
       }
       if (bs <= 0 || (it > 0 && bs < 0.15 * first)) break;
@@ -208,9 +221,11 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
   if (global_max <= 0) return {};
 
   // ---- link frame picks into notes ----
-  struct Open { std::vector<double> midi, sal; int start, last; };
+  struct Open { std::vector<double> midi, sal; int start, last; double peak; int picked; double last_pitch; };
   std::vector<Open> open, done;
   const int max_gap = 5;
+  const double hold_ratio = 0.3;
+  const int min_len = std::max(3, int(std::lround(0.07 / a.frame_seconds())));
   for (int f = 0; f < frames; ++f) {
     std::vector<Pick> ps;
     for (auto& p : picks[size_t(f)]) if (p.salience > 0.02 * global_max) ps.push_back(p);
@@ -224,9 +239,38 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
       if (bi >= 0) {
         for (int g = o.last + 1; g < f; ++g) { o.midi.push_back(0); o.sal.push_back(0); }  // gap
         o.midi.push_back(ps[size_t(bi)].midi); o.sal.push_back(ps[size_t(bi)].salience); o.last = f; used[size_t(bi)] = true;
+        o.peak = std::max(o.peak, ps[size_t(bi)].salience); ++o.picked; o.last_pitch = ps[size_t(bi)].midi;
       }
     }
-    for (size_t k = 0; k < ps.size(); ++k) if (!used[k]) open.push_back({{ps[k].midi}, {ps[k].salience}, f, f});
+    // Notes not picked this frame (louder notes on top) that still clearly sound are held: only
+    // established notes (picked for a while), lowest first, never on an overtone of another sounding
+    // note (an overtone's own "fundamental" is always there) and never twice on one pitch.
+    if (hold_notes && !hold[size_t(f)].empty()) {
+      std::vector<double> sounding;
+      for (auto& o : open) if (o.last == f) sounding.push_back(o.midi.back());
+      for (size_t k = 0; k < ps.size(); ++k) if (!used[k]) sounding.push_back(ps[k].midi);
+      std::vector<size_t> low(open.size()); std::iota(low.begin(), low.end(), 0);
+      std::sort(low.begin(), low.end(), [&](size_t i, size_t j) { return open[i].midi.back() < open[j].midi.back(); });
+      for (size_t oi : low) {
+        Open& o = open[oi];
+        if (o.last == f || o.picked < min_len) continue;
+        const double cur = o.midi.back() > 0 ? o.midi.back() : o.last_pitch;
+        bool overtone_or_twice = false;
+        for (double p : sounding) {
+          if (std::fabs(cur - p) < 0.6) overtone_or_twice = true;
+          for (int m = 2; m <= 8 && !overtone_or_twice; ++m) if (std::fabs(cur - p - 12 * std::log2(double(m))) < 0.5) overtone_or_twice = true;
+        }
+        if (overtone_or_twice) continue;
+        long ci = long(std::lround((cur - cands[0].midi) / 0.2)); double hs = 0;
+        for (long d = -1; d <= 1; ++d) if (ci + d >= 0 && ci + d < long(cands.size())) hs = std::max(hs, double(hold[size_t(f)][size_t(ci + d)]));
+        if (hs >= hold_ratio * o.peak && hs >= 0.02 * global_max) {
+          for (int g = o.last + 1; g < f; ++g) { o.midi.push_back(0); o.sal.push_back(0); }
+          o.midi.push_back(cur); o.sal.push_back(std::min(hs, o.peak)); o.last = f;
+          sounding.push_back(cur);
+        }
+      }
+    }
+    for (size_t k = 0; k < ps.size(); ++k) if (!used[k]) open.push_back({{ps[k].midi}, {ps[k].salience}, f, f, ps[k].salience, 1, ps[k].midi});
     for (size_t i = 0; i < open.size();) {
       if (f - open[i].last > max_gap) { done.push_back(std::move(open[i])); open.erase(open.begin() + long(i)); }
       else ++i;
@@ -236,7 +280,6 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
 
   // ---- split repeated attacks, filter, build notes ----
   const double fsec = a.frame_seconds();
-  const int min_len = std::max(3, int(std::lround(0.07 / fsec)));
   std::vector<Note> notes;
   auto emit = [&](const Open& o, int s, int e) {  // [s, e) indexes into o
     while (e > s && o.sal[size_t(e - 1)] <= 0) --e;
@@ -246,6 +289,19 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a) {
     if (!cnt || mean / cnt < 0.03 * global_max) return;
     Note n; n.start = o.start + s; n.end = o.start + e;
     n.track.assign(o.midi.begin() + s, o.midi.begin() + e);
+    // chord instruments hold a steady pitch: readings pulled off by other notes' overtones (more than
+    // a third of a semitone from the note's typical pitch) are replaced, then a light median filter
+    { std::vector<double> v; for (double m : n.track) if (m > 0) v.push_back(m);
+      if (!v.empty()) {
+        std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end()); const double med = v[v.size() / 2];
+        for (double& m : n.track) if (m > 0 && std::fabs(m - med) > 0.35) m = med;
+        std::vector<double> t = n.track;
+        for (size_t i = 0; i < t.size(); ++i) {
+          if (n.track[i] <= 0) continue;
+          std::vector<double> w; for (long k = long(i) - 2; k <= long(i) + 2; ++k) if (k >= 0 && k < long(t.size()) && t[size_t(k)] > 0) w.push_back(t[size_t(k)]);
+          std::nth_element(w.begin(), w.begin() + long(w.size() / 2), w.end()); n.track[i] = w[w.size() / 2];
+        }
+      } }
     n.level_db = 20 * std::log10(mean / cnt / global_max);
     notes.push_back(std::move(n));
   };
@@ -352,10 +408,11 @@ Audio detail::render_chords(const Analysis& a, const std::vector<Note>& notes, c
     const NoteEdit& e = it->second;
     if (e.pitch_shift == 0 && e.drift == 1 && e.vibrato == 1 && e.gain_db == 0) continue;  // timing/formant: voice only
     PitchParts p = split_pitch(a, n);
-    Ed d; d.n = &n; d.f0 = std::max(0, int(n.start - ramp)); d.f1 = std::min(frames, int(n.end + ramp) + 1);
+    const double nramp = std::max(1.0, std::min(ramp, 0.5 * (n.end - n.start)));  // reach the new pitch even on short notes
+    Ed d; d.n = &n; d.f0 = std::max(0, int(n.start - nramp)); d.f1 = std::min(frames, int(n.end + nramp) + 1);
     d.shift.assign(size_t(d.f1 - d.f0), 0); d.gain.assign(size_t(d.f1 - d.f0), 0);
     for (int f = d.f0; f < d.f1; ++f) {
-      double w = edge_weight(f, n.start, n.end, ramp), inner = 0;
+      double w = edge_weight(f, n.start, n.end, nramp), inner = 0;
       if (f >= n.start && f < n.end) { size_t k = size_t(f - n.start); inner = (e.drift - 1) * p.drift[k] + (e.vibrato - 1) * p.vibrato[k]; }
       d.shift[size_t(f - d.f0)] = w * (e.pitch_shift + inner); d.gain[size_t(f - d.f0)] = w * e.gain_db;
       touched[size_t(f)] = std::max(touched[size_t(f)], w);

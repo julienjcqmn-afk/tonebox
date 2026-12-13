@@ -26,6 +26,8 @@ target_link_libraries(tonebox tonebox_engine)
 
 add_executable(tune_voice tools/tune_voice.cpp)
 target_link_libraries(tune_voice tonebox_engine)
+add_executable(quality tools/quality.cpp)
+target_link_libraries(quality tonebox_engine)
 add_executable(engine_tests tests/engine_tests.cpp)
 target_link_libraries(engine_tests tonebox_engine)
 

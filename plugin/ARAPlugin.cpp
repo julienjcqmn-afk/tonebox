@@ -164,6 +164,14 @@ class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAEx
     if (auto* ph = getPlayHead()) if (auto p = ph->getPosition()) {
       songSeconds.store(p->getTimeInSeconds().orFallback(-1)); isPlaying = p->getIsPlaying(); playing.store(isPlaying);
       songSample = p->getTimeInSamples().orFallback(0);
+      // tempo + bar position, for the bar grid in record-first mode (ARA mode reads Logic's tempo map)
+      const auto bpm = p->getBpm(); const auto ts = p->getTimeSignature(); const auto ppq = p->getPpqPosition();
+      const auto sec = p->getTimeInSeconds(); const auto barPpq = p->getPpqPositionOfLastBarStart();
+      if (bpm && ts && ppq && sec) {
+        hostBpm.store(*bpm); hostNum.store(ts->numerator); hostDen.store(ts->denominator);
+        hostPpq.store(*ppq); hostSec.store(*sec); hostBarPpq.store(barPpq ? *barPpq : 0.0);
+        hostTempoKnown.store(true);
+      }
     }
     if (isBoundToARA()) {
       if (!processBlockForARA(buffer, isRealtime(), getPlayHead())) processBlockBypassed(buffer, midi);
@@ -203,6 +211,10 @@ class ToneboxProcessor final : public AudioProcessor, public AudioProcessorARAEx
   double takeSeconds() const { std::lock_guard<std::mutex> l(takeMutex); return take ? double(take->samples.size()) / take->sample_rate : 0; }
 
   std::atomic<double> songSeconds{-1};
+  // what the host's play head last said about tempo (record-first mode's bar grid)
+  std::atomic<bool> hostTempoKnown{false};
+  std::atomic<double> hostBpm{120}, hostPpq{0}, hostSec{0}, hostBarPpq{0};
+  std::atomic<int> hostNum{4}, hostDen{4};
   std::atomic<bool> playing{false};
   std::atomic<double> sampleRate{44100};
   Session session;
@@ -360,13 +372,19 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
     }
     if (araListening && !region && ++idleTicks % 30 == 0)  // the host may add regions after the window opened
       if (auto* view = getARAEditorView()) showFirstRegionInDocument(*view);
+    const bool gridTick = ++gridTicks % 15 == 0;  // twice a second: follows tempo edits and moved clips
     if (recordEditor) {
       updateRecordUi();
       const double song = proc.songSeconds.load();
       recordEditor->setPlayhead(song < 0 ? -1 : song - double(proc.capture.playbackStart()) / proc.sampleRate.load());
+      if (gridTick && proc.hasTake() && proc.hostTempoKnown.load())
+        recordEditor->setGrid(make_constant_grid(proc.hostBpm.load(), proc.hostNum.load(), proc.hostDen.load(), proc.hostSec.load(),
+                                                 proc.hostPpq.load(), proc.hostBarPpq.load(),
+                                                 double(proc.capture.playbackStart()) / proc.sampleRate.load(), proc.takeSeconds()));
       return;
     }
     if (!editor || !region) return;
+    if (gridTick || region != gridRegion) { gridRegion = region; editor->setGrid(araGrid()); }
     double song = proc.songSeconds.load();
     // song time -> time inside the clip being shown
     double t = song < 0 ? -1 : song - region->getStartInPlaybackTime() + region->getStartInAudioModificationTime();
@@ -381,7 +399,30 @@ class ToneboxEditor final : public AudioProcessorEditor, public AudioProcessorEd
   ToneboxModification* currentMod = nullptr;
   ARAPlaybackRegion* region = nullptr;
   bool araListening = false;
-  int idleTicks = 0;
+  int idleTicks = 0, gridTicks = 0;
+  ARAPlaybackRegion* gridRegion = nullptr;
+
+  // Logic's tempo map and time signatures, as bar/beat lines in the shown clip's own time
+  Grid araGrid() const {
+    if (!region || !currentMod) return {};
+    auto* seq = region->getRegionSequence(); if (!seq) return {};
+    auto* mc = seq->getMusicalContext(); if (!mc) return {};
+    const ARA::PlugIn::HostContentReader<ARA::kARAContentTypeTempoEntries> tempoReader(mc);
+    const ARA::PlugIn::HostContentReader<ARA::kARAContentTypeBarSignatures> sigReader(mc);
+    if (!tempoReader) return {};
+    std::vector<TempoPoint> tempo; std::vector<BarSignature> sigs;
+    for (ARA::ARAInt32 i = 0; i < tempoReader.getEventCount(); ++i) {
+      const auto* e = tempoReader.getDataPtrForEvent(i); tempo.push_back({e->timePosition, e->quarterPosition});
+    }
+    if (sigReader)
+      for (ARA::ARAInt32 i = 0; i < sigReader.getEventCount(); ++i) {
+        const auto* e = sigReader.getDataPtrForEvent(i); sigs.push_back({int(e->numerator), int(e->denominator), e->position});
+      }
+    auto* src = currentMod->getAudioSource();
+    const double clipStart = region->getStartInPlaybackTime() - region->getStartInAudioModificationTime();
+    const double len = src->getSampleRate() > 0 ? double(src->getSampleCount()) / src->getSampleRate() : 0;
+    return make_grid(std::move(tempo), std::move(sigs), clipStart, len);
+  }
 };
 
 AudioProcessorEditor* ToneboxProcessor::createEditor() { return new ToneboxEditor(*this); }
