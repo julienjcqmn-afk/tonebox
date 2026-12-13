@@ -12,9 +12,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 0   # full history: the build number is the commit count, the same on Mac and Windows
 
       - name: Configure
-        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DTONEBOX_BUILD=${{ github.run_number }}
+        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DTONEBOX_BUILD=$(git rev-list --count HEAD)
 
       - name: Build (engine tests, AU, VST3)
         run: cmake --build build --config Release --target engine_tests tonebox_capture_test Tonebox_AU Tonebox_VST3 -- -quiet
@@ -35,6 +36,7 @@ jobs:
           # tar keeps the executable bits (artifact zips lose them); this is what the install command downloads
           tar -czf Tonebox-mac.tar.gz -C dist Tonebox.component Tonebox.vst3 INSTALL.txt
           mv Tonebox-mac.tar.gz dist/
+          echo "0.1.$(git rev-list --count HEAD)" > dist/version.txt
           mkdir -p ~/Library/Audio/Plug-Ins/VST3 && cp -R "$VST" ~/Library/Audio/Plug-Ins/VST3/
 
       - uses: actions/upload-artifact@v4
