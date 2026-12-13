@@ -59,7 +59,9 @@ jobs:
         timeout-minutes: 15
         run: |
           TH=$(find "$RUNNER_TEMP/ara" -name ARATestHost.exe -type f | head -1)
-          VST=$(find "$PWD/build" -type d -name "Tonebox.vst3" -path "*Release*" | head -1)
+          BUNDLE=$(find "$PWD/build" -type d -name "Tonebox.vst3" -path "*Release*" | head -1)
+          # on Windows the host calls LoadLibrary, so it needs the DLL inside the bundle, not the bundle folder
+          VST=$(cygpath -w "$BUNDLE/Contents/x86_64-win/Tonebox.vst3"); echo "plug-in: $VST"; ls -la "$BUNDLE/Contents/x86_64-win"
           mkdir -p ara-logs; FAIL=0
           # same WAV workaround as on the Mac: the SDK's reader needs an iXML chunk to stop at the end of the file
           WAV="$RUNNER_TEMP/test-ixml.wav"
@@ -72,7 +74,7 @@ jobs:
           PY
           for tc in ContentReading PlaybackRendering Archiving EditorView; do
             echo "::group::$tc"
-            timeout 90 "$TH" -vst3 "$VST" -test $tc -file "$WAV" > "ara-logs/$tc.log" 2>&1; rc=$?
+            rc=0; timeout 90 "$TH" -vst3 "$VST" -test $tc -file "$WAV" > "ara-logs/$tc.log" 2>&1 || rc=$?
             tail -30 "ara-logs/$tc.log"; echo "::endgroup::"
             echo "$tc: exit $rc" | tee -a ara-logs/summary.txt
             [ $rc -eq 0 ] || FAIL=1
