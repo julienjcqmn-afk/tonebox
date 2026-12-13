@@ -81,7 +81,12 @@ std::vector<double> follow_harmonics(const std::vector<double>& mag, double f0, 
 }  // namespace
 
 // ======================= detection =======================
-std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes) {
+std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes, Detail detail_level) {
+  // detail levels: simple = longer notes only, pieces joined across longer gaps, more flickers dropped;
+  // all = short and faint notes kept too (marked small); ghosts (overtones) are dropped at every level
+  const bool simple = detail_level == Detail::simple, all = detail_level == Detail::all;
+  const double min_len_s = simple ? 0.15 : all ? 0.035 : 0.07, floor_share = simple ? 0.06 : all ? 0.012 : 0.03;
+  const int join_gap = simple ? 16 : 8;
   if (a.sample_rate < 8000 || a.source.samples.empty()) return {};
   const Stft st = stft_for(a);
   const auto& x = a.source.samples;
@@ -225,10 +230,11 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes)
   std::vector<Open> open, done;
   const int max_gap = 5;
   const double hold_ratio = 0.3;
-  const int min_len = std::max(3, int(std::lround(0.07 / a.frame_seconds())));
+  const int min_len = std::max(all ? 2 : 3, int(std::lround(min_len_s / a.frame_seconds())));
+  const int normal_len = std::max(3, int(std::lround(0.07 / a.frame_seconds())));
   for (int f = 0; f < frames; ++f) {
     std::vector<Pick> ps;
-    for (auto& p : picks[size_t(f)]) if (p.salience > 0.02 * global_max) ps.push_back(p);
+    for (auto& p : picks[size_t(f)]) if (p.salience > (all ? 0.012 : 0.02) * global_max) ps.push_back(p);
     std::vector<bool> used(ps.size(), false);
     // match strongest open notes first
     std::vector<size_t> order(open.size()); std::iota(order.begin(), order.end(), 0);
@@ -286,7 +292,7 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes)
     if (e - s < min_len) return;
     double mean = 0; int cnt = 0;
     for (int i = s; i < e; ++i) if (o.sal[size_t(i)] > 0) { mean += o.sal[size_t(i)]; ++cnt; }
-    if (!cnt || mean / cnt < 0.03 * global_max) return;
+    if (!cnt || mean / cnt < floor_share * global_max) return;
     Note n; n.start = o.start + s; n.end = o.start + e;
     n.track.assign(o.midi.begin() + s, o.midi.begin() + e);
     // chord instruments hold a steady pitch: readings pulled off by other notes' overtones (more than
@@ -303,6 +309,7 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes)
         }
       } }
     n.level_db = 20 * std::log10(mean / cnt / global_max);
+    n.small = all && (e - s < normal_len || mean / cnt < 0.03 * global_max);
     notes.push_back(std::move(n));
   };
   for (auto& o : done) {
@@ -329,12 +336,12 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes)
       if (i == j) continue;
       Note& p = notes[i]; Note& q = notes[j];
       int gap = q.start - p.end;
-      if (gap < -2 || gap > 8 || std::fabs(mean_pitch(p) - mean_pitch(q)) > 0.5 || q.level_db > p.level_db + 6) continue;
+      if (gap < -2 || gap > join_gap || std::fabs(mean_pitch(p) - mean_pitch(q)) > 0.5 || q.level_db > p.level_db + 6) continue;
       int e = std::max(p.end, q.end);
       std::vector<double> t(size_t(e - p.start), 0.0);
       for (int f = p.start; f < p.end; ++f) t[size_t(f - p.start)] = p.track[size_t(f - p.start)];
       for (int f = std::max(q.start, p.start); f < q.end; ++f) if (q.track[size_t(f - q.start)] > 0) t[size_t(f - p.start)] = q.track[size_t(f - q.start)];
-      p.track = std::move(t); p.end = e; p.level_db = std::max(p.level_db, q.level_db);
+      p.track = std::move(t); p.end = e; p.level_db = std::max(p.level_db, q.level_db); p.small = p.small && q.small;
       notes.erase(notes.begin() + long(j)); merged = true;
     }
   }
@@ -348,10 +355,12 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes)
         louder = std::max(louder, o.level_db);
         if (o.start <= n.start && o.end >= n.end && (o.end - o.start) >= 3 * len) holder = std::max(holder, o.level_db);
       }
-      if (len * fsec < 0.15 && n.level_db < louder - 8) continue;
       // a brief, faint blip inside a long held note: beating between close overtones, not a note
-      if (len * fsec < 0.3 && n.level_db < holder - 12) continue;
+      const bool flicker = (len * fsec < (simple ? 0.25 : 0.15) && n.level_db < louder - (simple ? 6 : 8)) ||
+                           (len * fsec < 0.3 && n.level_db < holder - (simple ? 9 : 12));
+      if (flicker && !all) continue;
       keep.push_back(n);
+      if (flicker) keep.back().small = true;
     }
     notes = std::move(keep); }
   // drop ghosts: an octave/twelfth/two octaves above a far stronger note that covers it
@@ -387,7 +396,7 @@ std::vector<Note> detail::detect_chord_notes(const Analysis& a, bool hold_notes)
   std::sort(out.begin(), out.end(), [](const Note& p, const Note& q) { return p.start != q.start ? p.start < q.start : p.track[0] < q.track[0]; });
   for (size_t k = 0; k < out.size(); ++k) {
     out[k].id = int(k) + 1;
-    double lvl = out[k].level_db; fill_stats(a, out[k]); out[k].level_db = lvl;
+    double lvl = out[k].level_db; const bool sm = out[k].small; fill_stats(a, out[k]); out[k].level_db = lvl; out[k].small = sm;
   }
   return out;
 }

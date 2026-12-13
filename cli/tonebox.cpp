@@ -50,21 +50,22 @@ int main(int argc, char** argv) {
       return d;
     };
     AnalyzeOptions ao; ao.mode = mode_from_name(opt("--mode", "automatic"));
+    const Detail detail = detail_from_name(opt("--detail", "normal"));
     if (a.size() >= 2 && a[0] == "analyze") {
-      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an);
+      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an, detail);
       std::printf("mode: %s (polyphony %.2f), %d channel(s)\n", mode_name(an.mode), an.polyphony, an.source.channel_count());
       print_notes(an, notes);
       if (a.size() >= 3 && a[2].rfind("--", 0) != 0) std::ofstream(a[2]) << notes_json(an, notes).dump(1);
       return 0;
     }
     if (a.size() >= 4 && a[0] == "render") {
-      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an);
+      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an, detail);
       json ej; std::ifstream(a[2]) >> ej;
       write_wav(a[3], render(an, notes, edits_from_json(ej)));
       return 0;
     }
     if (a.size() >= 3 && a[0] == "tune") {
-      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an);
+      Analysis an = analyze(read_wav(a[1]), ao); auto notes = detect_notes(an, detail);
       Edits e = tune_to_scale(notes, opt("--key", "C"), opt("--scale", "major"), std::stod(opt("--amount", "1")),
                               std::stod(opt("--drift", "0")));
       write_wav(a[2], render(an, notes, e));
@@ -72,7 +73,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     std::fprintf(stderr, "usage:\n  tonebox analyze in.wav [notes.json]\n  tonebox render in.wav edits.json out.wav\n"
-                         "  tonebox tune in.wav out.wav --key C --scale major [--amount 1] [--drift 0]\n  (all take --mode automatic|voice|chords)\n");
+                         "  tonebox tune in.wav out.wav --key C --scale major [--amount 1] [--drift 0]\n  (all take --mode automatic|voice|chords and --detail simple|normal|all)\n");
     return 2;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

@@ -81,6 +81,63 @@ int main(int argc, char** argv) {
   auto mid = play(cap, session, sr, songStart + juce::int64(1.234 * sr), 0.1, true, [&](juce::int64) { return other; });
   check(mid[7] == float(rendered->samples[size_t(1.234 * sr) + 7]), "starting playback mid-take lands on the right sample");
 
+  std::printf("Note preview (click a note)\n");
+  {
+    const Note n1 = session.notes().at(1);
+    const double fsec = session.analysis()->frame_seconds(), t0 = n1.start * fsec, t1 = n1.end * fsec;
+    session.previewRange(t0, t1);
+    auto pv = play(cap, session, sr, 0, (t1 - t0) + 0.5, false, [&](juce::int64) { return other; });
+    const size_t pre = size_t(0.03 * sr), mid = pre + size_t((t1 - t0) / 2 * sr);
+    const double want = other + rendered->samples[size_t((t0 - 0.03) * sr) + mid];
+    check(std::abs(pv[mid] - want) < 1e-5, "stopped: the clicked note plays (edited) on top of the input", pv[mid] - other);
+    size_t last = 0; for (size_t i = 0; i < pv.size(); ++i) if (std::abs(pv[i] - other) > 1e-6) last = i;
+    check(std::abs(double(last) / sr - ((t1 - t0) + 0.09)) < 0.02, "and stops after the note (s)", double(last) / sr);
+    check(pv.back() == other, "then only the input again");
+    session.previewRange(t0, t1);
+    auto during = play(cap, session, sr, songStart, 0.1, true, [&](juce::int64) { return other; });
+    auto after = play(cap, session, sr, 0, 0.1, false, [&](juce::int64) { return other; });
+    bool quiet = true; for (float v : after) quiet &= v == other;
+    check(quiet, "starting the song cuts a preview off");
+    session.previewRange(t0, t0);  // empty: nothing
+    auto none = play(cap, session, sr, 0, 0.05, false, [&](juce::int64) { return other; });
+    quiet = true; for (float v : none) quiet &= v == other;
+    check(quiet, "an empty range plays nothing");
+  }
+
+  std::printf("Detail levels\n");
+  {
+    const auto before = session.notes(); const Note small1 = before.at(1);
+    // follow the longest note through the levels (a short one may be merged into its neighbour at Simple)
+    Note n1 = before.at(0); for (auto& n : before) if (n.end - n.start > n1.end - n1.start) n1 = n;
+    { auto e2 = session.edits(); e2.notes[n1.id].pitch_shift = 2; session.setEdits(e2); }
+    for (const char* lvl : {"all", "simple", "normal"}) {
+      auto d = session.edits(); d.detail = detail_from_name(lvl); session.setEdits(d);
+      for (int i = 0; i < 1200 && session.findingNotes(); ++i) juce::Thread::sleep(20);
+      for (int i = 0; i < 1200 && session.renderPending(); ++i) juce::Thread::sleep(20);
+      const auto ns = session.notes(); const auto ed = session.edits();
+      const Note* same = nullptr; int ov = 0;
+      for (auto& n : ns) { int o = std::min(n.end, n1.end) - std::max(n.start, n1.start); if (o > ov) { ov = o; same = &n; } }
+      char what[96]; std::snprintf(what, sizeof what, "%s: %d notes, the edit moved along to the same note", lvl, int(ns.size()));
+      check(same && ed.notes.count(same->id) && ed.notes.at(same->id).pitch_shift == 2, what, double(ns.size()));
+    }
+    check(session.notes().size() == before.size(), "back at More: the same notes as before", double(session.notes().size()));
+    check(session.edits().notes.count(small1.id) && session.edits().notes.at(small1.id).pitch_shift == 2,
+          "back at More: the short note's edit is back too", 0);
+    auto d = session.edits(); d.detail = Detail::all; session.setEdits(d);
+    for (int i = 0; i < 1200 && session.findingNotes(); ++i) juce::Thread::sleep(20);
+    const juce::String saved = session.editsToJson();
+    check(saved.contains("\"detail\": \"all\""), "the level is saved with the project");
+    // reopening: the saved note ids belong to "all", so they are used as they are
+    Session s2; s2.setEditsFromJson(saved); s2.setAudio(take);
+    for (int i = 0; i < 1200 && (s2.state() != Session::State::ready || s2.findingNotes()); ++i) juce::Thread::sleep(50);
+    check(s2.edits().detail == Detail::all && s2.notes().size() == session.notes().size(), "a reopened project finds the notes at its level", double(s2.notes().size()));
+    check(s2.edits().notes.size() == session.edits().notes.size() && s2.edits().notes.begin()->first == session.edits().notes.begin()->first,
+          "and its edits stay on the same notes");
+    d = session.edits(); d.detail = Detail::normal; session.setEdits(d);
+    for (int i = 0; i < 1200 && session.findingNotes(); ++i) juce::Thread::sleep(20);
+    for (int i = 0; i < 1200 && session.renderPending(); ++i) juce::Thread::sleep(20);
+  }
+
   std::printf("Saving in the project\n");
   auto mb = saveTakeState(take, start, session.editsToJson());
   Audio back; juce::int64 bstart = 0; juce::String json;

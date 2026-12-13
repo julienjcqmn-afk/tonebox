@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include "../engine/tonebox.h"
@@ -47,6 +48,27 @@ static Audio synth_voice() {
     a.samples[i] = 0.25 * env * v + 1e-4 * noise(rng);
   }
   return a;
+}
+
+// a sung line from pieces (start, end, MIDI, level); pieces that touch are sung legato (no fade between)
+struct Sung { double t0, t1, midi, level; };
+static Audio sing(const std::vector<Sung>& ss, double dur, unsigned seed = 11) {
+  const int fs = 44100; Audio v; v.sample_rate = fs; v.samples.assign(size_t(dur * fs), 0);
+  std::vector<double> ph(80, 0); std::mt19937 rng(seed); std::normal_distribution<double> nz(0, 1);
+  auto touches = [&](double t, bool end) { for (auto& q : ss) if (std::fabs((end ? q.t1 : q.t0) - t) < 1e-9) return true; return false; };
+  for (size_t i = 0; i < v.samples.size(); ++i) {
+    double t = double(i) / fs, midi = -1, env = 0, lvl = 0;
+    for (auto& q : ss) if (t >= q.t0 && t < q.t1) {
+      midi = q.midi; lvl = q.level; env = 1;
+      if (!touches(q.t0, true)) env = std::min(env, (t - q.t0) / 0.01);
+      if (!touches(q.t1, false)) env = std::min(env, (q.t1 - t) / 0.01);
+    }
+    if (midi < 0) { v.samples[i] = 1e-4 * nz(rng); continue; }
+    double f0 = midi_to_hz(midi), x = 0;
+    for (int h = 1; h < 80 && h * f0 < 8000; ++h) { ph[size_t(h)] += 2 * M_PI * h * f0 / fs; x += vowel(h * f0) * std::sin(ph[size_t(h)]); }
+    v.samples[i] = 0.25 * lvl * env * x + 1e-4 * nz(rng);
+  }
+  return v;
 }
 
 // ---------- helpers ----------
@@ -364,6 +386,52 @@ int main() {
     auto cb = bars(c);
     check(!cb.empty() && near(cb[0].first, 0) && cb[0].second == 5 && cb.size() == 2 && near(cb[1].first, 2.4) && cb[1].second == 6,
           "play-head tempo only: bar 5 at the clip start, bar 6 at 2.4 s", cb.empty() ? 0 : cb[0].second, 5);
+  }
+
+  std::printf("Detail levels (Simple / More / All)\n");
+  { Audio v = synth_voice(); Analysis va = analyze(v);
+    auto ns = detect_notes(va, Detail::simple), nn = detect_notes(va, Detail::normal), na = detect_notes(va, Detail::all);
+    std::printf("  synthetic voice: simple %zu, more %zu, all %zu notes\n", ns.size(), nn.size(), na.size());
+    check(ns.size() <= nn.size() && nn.size() <= na.size(), "simple <= more <= all (voice)", double(na.size() - ns.size()), 0);
+    // a 45 ms flick up to D4 inside a held A3: More folds it into the A3, All shows it as a small blob
+    Audio f = sing({{0.10, 0.60, 57, 1}, {0.60, 0.645, 62, 1}, {0.645, 1.20, 57, 1}}, 1.4);
+    Analysis fa = analyze(f, {Mode::voice});
+    auto fn = detect_notes(fa, Detail::normal), fl = detect_notes(fa, Detail::all), fs = detect_notes(fa, Detail::simple);
+    auto has_d4 = [](const std::vector<Note>& v, bool* small) { for (auto& n : v) if (std::fabs(n.pitch - 62) < 1.2) { if (small) *small = n.small; return true; } return false; };
+    bool small = false;
+    std::printf("  flick: simple %zu, more %zu, all %zu notes\n", fs.size(), fn.size(), fl.size());
+    check(!has_d4(fn, nullptr), "More: 45 ms flick is not a note of its own", double(fn.size()), 1);
+    check(has_d4(fl, &small) && small, "All: the flick is there, as a small blob", small, 1);
+    check(!has_d4(fs, nullptr) && fs.size() <= fn.size(), "Simple: no flick, no more notes than More", double(fs.size()), double(fn.size()));
+    bool normal_small = false; for (auto& n : nn) normal_small |= n.small;
+    check(!normal_small, "More marks nothing as small", normal_small, 0);
+    // edits move along to the notes in the same place
+    const Note* c4 = note_at(nn, va, 1.55);
+    if (c4) {
+      std::map<int, NoteEdit> ed; ed[c4->id].pitch_shift = 2;
+      for (auto lvl : {Detail::simple, Detail::all}) {
+        auto other = lvl == Detail::simple ? ns : na;
+        auto moved = carry_edits(nn, ed, other);
+        const Note* t = note_at(other, va, 1.55); int edited = 0;
+        for (auto& [id, e] : moved) if (!e.is_identity()) ++edited;
+        check(t && moved.count(t->id) && moved[t->id].pitch_shift == 2,
+              lvl == Detail::simple ? "edit carried to the same note at Simple" : "edit carried to the same note at All", t ? t->pitch : 0, 60);
+        check(edited >= 1 && edited <= 2, "and to nothing far away", edited, 1);
+      }
+      auto back = carry_edits(na, carry_edits(nn, ed, na), nn);
+      check(back.count(c4->id) && back[c4->id].pitch_shift == 2, "More -> All -> More keeps the edit on its note", double(back.size()), 1);
+    } else check(false, "C4 note at 1.55 s to edit", 0, 1);
+    // chords
+    const std::vector<Tone> tones = {{0.10, 1.20, 60}, {0.10, 1.20, 64}, {0.10, 1.20, 67}, {1.40, 2.50, 57}, {1.40, 2.50, 60},
+                                     {1.40, 2.50, 64}, {1.40, 2.50, 69}, {2.70, 3.30, 62}};
+    Audio pia = synth_piano(tones, 3.5); Analysis ca = analyze(pia, {Mode::chords});
+    auto cs = detect_notes(ca, Detail::simple), cn = detect_notes(ca, Detail::normal), cl = detect_notes(ca, Detail::all);
+    std::printf("  chords: simple %zu, more %zu, all %zu notes\n", cs.size(), cn.size(), cl.size());
+    check(cs.size() == 8 && cn.size() == 8, "clear chords: Simple and More both find the 8 notes", double(cs.size()), 8);
+    check(cl.size() >= cn.size(), "All finds at least as many", double(cl.size()), double(cn.size()));
+    int big = 0; for (auto& n : cl) if (!n.small) ++big;
+    check(big >= 8, "All: the 8 real notes are full blobs", big, 8);
+    check(detail_from_name(detail_name(Detail::all)) == Detail::all && detail_from_name("x") == Detail::normal, "detail names round-trip", 1, 1);
   }
 
   std::printf("Edge cases\n");

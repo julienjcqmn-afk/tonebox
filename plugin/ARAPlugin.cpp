@@ -71,7 +71,18 @@ class ToneboxPlaybackRenderer final : public ARAPlaybackRenderer {
   }
   bool processBlock(AudioBuffer<float>& buffer, AudioProcessor::Realtime, const AudioPlayHead::PositionInfo& pos) noexcept override {
     buffer.clear();
-    if (!pos.getIsPlaying()) return true;
+    if (!pos.getIsPlaying()) {
+      // stopped: only a note preview sounds (each clip's once, even if several regions show it)
+      const ToneboxModification* seen[64]; int nSeen = 0;
+      for (auto* region : getPlaybackRegions()) {
+        auto* mod = region->getAudioModification<ToneboxModification>();
+        if (std::find(seen, seen + nSeen, mod) != seen + nSeen) continue;
+        if (nSeen < 64) seen[nSeen++] = mod;
+        mod->session.mixPreview(buffer, sampleRate);
+      }
+      return true;
+    }
+    for (auto* region : getPlaybackRegions()) region->getAudioModification<ToneboxModification>()->session.stopPreview();
     const auto n = buffer.getNumSamples();
     const auto block = Range<int64>::withStartAndLength(pos.getTimeInSamples().orFallback(0), n);
     bool ok = true;

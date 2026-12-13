@@ -40,3 +40,18 @@
   only when lowering (raising measured better with the nearest cycle). Smoothness slider = Edits.transition_ms
   20..250 ms. Upward moves still add ~0.5 dB of harmonic wobble (cycle repeats) - known.
 - Known gaps: host sample rate must equal the clip's (no resampling yet); no undo yet.
+- Detail levels + note preview (2026-12-13, Jules asked: "3 modes: simple with less notes, more notes, all notes
+  including some blobs" and "click a note -> play its audio"). engine: `Detail {simple, normal, all}`,
+  `detect_notes(a, detail)`; voice = `voice_params_for(detail)` (simple: penalty x4, min note 0.18 s, gate 14 dB;
+  all: penalty x0.4, min note 0.03 s, gate 40 dB, marks notes under the normal limits `Note::small`); chords = same
+  idea inside `detect_chord_notes`. On vocadito: simple ~60 %, all ~200 % of the normal note count. Shown in the
+  editor as "Notes: Simple / More / All + blobs" (small notes = thin, dimmer blobs). Saved in the edits JSON as
+  "detail"; note ids depend on it. Switching level only re-finds notes (no new analysis): Session::moveEdits keeps
+  each level's notes+edits, gives a level back its exact edits where the user changed nothing since, and otherwise
+  carries edits by time overlap (`carry_edits`, pitch within 1 semitone). A short edited note merged away at Simple
+  shows no edit there; it comes back at More.
+- Preview: PianoRoll mouseDown (single click, "Play a note when I click it" ticked) -> Session::previewRange(note
+  seconds) copies that stretch of the latest render (+30 ms before, +60 ms after, fades) into pv_; mixed in by the
+  ARA renderer / Capture only while the transport is stopped (playing cuts it off). pvInUse_ is a try-lock between
+  message thread and audio threads. Logic only processes a stopped track when it is selected/"live".
+- Windows builds are paused (user, 2026-12-13): build-windows.yml disabled on GitHub, its publish.sh line commented out.

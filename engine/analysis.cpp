@@ -273,16 +273,57 @@ PitchParts split_pitch(const Analysis& a, const Note& n) {
   return p;
 }
 
-std::vector<Note> detect_notes(const Analysis& a) {
-  return a.mode == Mode::chords ? a.chord_notes.empty() ? detail::detect_chord_notes(a) : a.chord_notes
-                                : detail::detect_voice_notes(a);
+const char* detail_name(Detail d) { return d == Detail::simple ? "simple" : d == Detail::all ? "all" : "normal"; }
+Detail detail_from_name(const std::string& s) { return s == "simple" ? Detail::simple : s == "all" ? Detail::all : Detail::normal; }
+
+std::vector<Note> detect_notes(const Analysis& a, Detail d) {
+  if (a.mode == Mode::chords)  // the analysis already found the normal-level notes while deciding the mode
+    return d == Detail::normal && !a.chord_notes.empty() ? a.chord_notes : detail::detect_chord_notes(a, true, d);
+  return detail::detect_voice_notes(a, detail::voice_params_for(d));
+}
+
+std::map<int, NoteEdit> carry_edits(const std::vector<Note>& from, const std::map<int, NoteEdit>& edits,
+                                    const std::vector<Note>& to) {
+  std::map<int, NoteEdit> out;
+  if (edits.empty()) return out;
+  for (const Note& n : to) {
+    const int len = std::max(1, n.end - n.start);
+    const Note* best = nullptr; int best_ov = 0;
+    for (const Note& o : from) {
+      auto it = edits.find(o.id);
+      if (it == edits.end() || it->second.is_identity()) continue;
+      const int ov = std::min(n.end, o.end) - std::max(n.start, o.start);
+      if (ov <= 0 || std::fabs(o.pitch - n.pitch) > 1.0) continue;  // other place, or another note of a chord
+      // the overlap must be a real part of one of the two (not a glide's edge touching the next note)
+      if (ov < 0.4 * len && ov < 0.4 * std::max(1, o.end - o.start)) continue;
+      if (ov > best_ov) { best_ov = ov; best = &o; }
+    }
+    if (best) out[n.id] = edits.at(best->id);
+  }
+  return out;
 }
 
 detail::VoiceParams detail::voice_params;
 
+detail::VoiceParams detail::voice_params_for(Detail d) {
+  VoiceParams p = voice_params;
+  if (d == Detail::simple) {  // fewer, longer notes: a note change must be big and held; short bits join a neighbour
+    p.penalty *= 4; p.min_piece_s = std::max(p.min_piece_s, 0.06); p.min_note_s = std::max(p.min_note_s, 0.18);
+    p.note_gate_db = std::min(p.note_gate_db, 14.0); p.keep_isolated_s = std::max(p.keep_isolated_s, 0.12);
+    p.attack_db = std::max(p.attack_db, 10.0);
+  } else if (d == Detail::all) {  // everything with a pitch: short fragments and faint bits too (marked small)
+    p.penalty *= 0.4; p.min_piece_s = std::min(p.min_piece_s, 0.02); p.min_note_s = std::min(p.min_note_s, 0.03);
+    p.note_gate_db = std::max(p.note_gate_db, 40.0); p.keep_isolated_s = std::min(p.keep_isolated_s, 0.015);
+    p.attack_db = std::min(p.attack_db, 4.0);
+    p.small_s = voice_params.min_note_s; p.small_db = voice_params.note_gate_db;
+  }
+  return p;
+}
+
+std::vector<Note> detail::detect_voice_notes(const Analysis& a) { return detect_voice_notes(a, voice_params); }
+
 // Voice notes: cut the pitch curve into notes at pitch changes and at new attacks.
-std::vector<Note> detail::detect_voice_notes(const Analysis& a) {
-  const VoiceParams& P = voice_params;
+std::vector<Note> detail::detect_voice_notes(const Analysis& a, const VoiceParams& P) {
   const int N = int(a.f0.size()); const double fsec = a.frame_seconds();
   // short notes count (fast runs, rap/ad-libs): 60 ms is enough to be a note; a change of pitch
   // must hold 30 ms to start a new one
@@ -427,11 +468,13 @@ std::vector<Note> detail::detect_voice_notes(const Analysis& a) {
       double own = -120, around = -120;
       for (int f = n.start; f < n.end && f < int(a.energy_db.size()); ++f) own = std::max(own, a.energy_db[size_t(f)]);
       for (int f = std::max(0, n.start - win); f < std::min(int(a.energy_db.size()), n.end + win); ++f) around = std::max(around, a.energy_db[size_t(f)]);
-      if (own >= around - P.note_gate_db) keep.push_back(n);
+      if (own < around - P.note_gate_db) continue;
+      n.small = (P.small_db > 0 && own < around - P.small_db) || (P.small_s > 0 && (n.end - n.start) * fsec < P.small_s);
+      keep.push_back(n);
     }
     notes = std::move(keep);
   }
-  for (size_t k = 0; k < notes.size(); ++k) { notes[k].id = int(k) + 1; fill_stats(a, notes[k]); }
+  for (size_t k = 0; k < notes.size(); ++k) { notes[k].id = int(k) + 1; const bool sm = notes[k].small; fill_stats(a, notes[k]); notes[k].small = sm; }
   return notes;
 }
 

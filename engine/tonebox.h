@@ -39,6 +39,7 @@ struct Note {
   double vibrato_rate = 0;    // Hz
   std::vector<double> track;  // this note's pitch per frame (MIDI) over [start, end); 0 = no pitch heard
   double level_db = 0;        // how loud the note is (for drawing)
+  bool small = false;         // a short or faint bit only shown at the "all" detail level (drawn as a small blob)
 };
 // ---------- analysis ----------
 enum class Mode { automatic, voice, chords };
@@ -65,7 +66,14 @@ struct AnalyzeOptions {
 };
 Analysis analyze(const Audio& audio, const AnalyzeOptions& opt = {});
 
-std::vector<Note> detect_notes(const Analysis& a);
+// How many notes to show: simple = fewer, longer notes (small wobbles merged); normal = the tuned
+// default; all = every note plus the short and faint bits (breaths, slides, fragments) as small blobs.
+enum class Detail { simple, normal, all };
+const char* detail_name(Detail d);
+Detail detail_from_name(const std::string& s);
+
+std::vector<Note> detect_notes(const Analysis& a, Detail d = Detail::normal);
+
 double hz_to_midi(double hz);
 double midi_to_hz(double midi);
 std::string note_name(double midi);  // "C#4 +12c"
@@ -92,7 +100,12 @@ struct Edits {
   std::map<int, NoteEdit> notes;   // by note id
   double transition_ms = 60;       // how smoothly edits fade in/out at note edges
   Mode analysis_mode = Mode::automatic;  // what the user picked: automatic, voice or chords
+  Detail detail = Detail::normal;        // how many notes to show (note ids depend on it)
 };
+// After the notes were found again (other detail level): the edits of the old notes, moved onto the new
+// notes in the same place (most overlap in time, near in pitch). New notes with no counterpart get none.
+std::map<int, NoteEdit> carry_edits(const std::vector<Note>& from, const std::map<int, NoteEdit>& edits,
+                                    const std::vector<Note>& to);
 Audio render(const Analysis& a, const std::vector<Note>& notes, const Edits& edits);
 
 // Correct every note to the nearest note of a key/scale. amount 0..1 (1 = exactly in tune),
@@ -117,12 +130,15 @@ struct VoiceParams {
   double confirm_s = 0.03, split_st = 0.75;          // rules mode only
   bool glide_rule = false; double glide_st = 1.0, glide_max_s = 0.16;
   double keep_isolated_s = 0.035;  // a lone voiced bit this long is still a note
+  double small_s = 0, small_db = 0;  // "all" level: notes shorter than this / this far under the loud parts nearby are marked small
 };
-extern VoiceParams voice_params;
+extern VoiceParams voice_params;   // the "normal" level
+VoiceParams voice_params_for(Detail d);
 std::vector<Note> detect_voice_notes(const Analysis& a);
+std::vector<Note> detect_voice_notes(const Analysis& a, const VoiceParams& P);
 // hold: let sounding notes continue under louder ones (off for the quick "is this chords?" check,
 // where a solo voice's overtones would otherwise look like several notes)
-std::vector<Note> detect_chord_notes(const Analysis& a, bool hold = true);
+std::vector<Note> detect_chord_notes(const Analysis& a, bool hold = true, Detail d = Detail::normal);
 void fill_stats(const Analysis& a, Note& n);
 Audio render_voice(const Analysis& a, const std::vector<Note>& notes, const Edits& edits);
 Audio render_chords(const Analysis& a, const std::vector<Note>& notes, const Edits& edits);

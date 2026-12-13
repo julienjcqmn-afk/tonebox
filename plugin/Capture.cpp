@@ -81,7 +81,8 @@ void Capture::process(juce::AudioBuffer<float>& buffer, bool playing, juce::int6
   }
   inProcess_.store(false);
 
-  if (!playing) return;  // stopped: pass the input through
+  if (!playing) { session.mixPreview(buffer, sampleRate); return; }  // stopped: the input, plus a note preview
+  session.stopPreview();
   auto take = session.rendered();
   if (!take || take->samples.empty() || take->sample_rate != int(std::lround(sampleRate))) return;
   const juce::int64 offset = songSample - playStart_.load(), len = juce::int64(take->samples.size());

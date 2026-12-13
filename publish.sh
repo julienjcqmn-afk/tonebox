@@ -37,5 +37,5 @@ publish() {
 
 FAIL=0
 publish build-mac.yml Tonebox-mac Tonebox-mac.tar.gz "Tonebox.component/Contents/MacOS/Tonebox" version.txt run-mac.txt || FAIL=1
-publish build-windows.yml Tonebox-windows Tonebox-windows.zip "Tonebox.vst3/Contents/x86_64-win/Tonebox.vst3" version-windows.txt run-windows.txt || FAIL=1
+# Windows paused (user, 2026-12-13): publish build-windows.yml Tonebox-windows Tonebox-windows.zip "Tonebox.vst3/Contents/x86_64-win/Tonebox.vst3" version-windows.txt run-windows.txt || FAIL=1
 exit $FAIL

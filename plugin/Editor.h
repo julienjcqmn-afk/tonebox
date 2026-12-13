@@ -19,6 +19,7 @@ class PianoRoll : public juce::Component {
   void fitToContent();
   std::function<void()> onSelection, onEdited;
   Edits& liveEdits() { return edits_; }
+  bool playOnClick = true;  // clicking a note plays it (as it sounds now)
 
   void paint(juce::Graphics&) override;
   void mouseDown(const juce::MouseEvent&) override;
@@ -37,6 +38,7 @@ class PianoRoll : public juce::Component {
   const Note* noteAt(juce::Point<float> p, bool* onRightEdge = nullptr) const;
   NoteEdit& editFor(int id) { return edits_.notes[id]; }
   double displayedPitch(const Note& n) const;
+  std::pair<double, double> noteSeconds(const Note& n) const;  // where the note sounds now (after time edits)
 
   Session& session_;
   std::vector<Note> notes_;
@@ -74,8 +76,9 @@ class EditorComponent : public juce::Component, private juce::Timer {
   juce::Slider drift_, vibrato_, formant_, gain_, amount_, smooth_;
   juce::Label driftL_, vibratoL_, formantL_, gainL_, amountL_, tuneL_, smoothL_;
   juce::TextButton snap_{"Snap to semitone"}, reset_{"Reset notes"}, tune_{"Tune all notes"};
-  juce::ComboBox key_, scale_, mode_;
-  juce::Label modeL_;
+  juce::ComboBox key_, scale_, mode_, detail_;
+  juce::Label modeL_, detailL_;
+  juce::ToggleButton play_{"Play a note when I click it"};
   juce::String gridInfo_;
   juce::LookAndFeel_V4 laf_;
 };

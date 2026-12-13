@@ -51,12 +51,17 @@ double PianoRoll::displayedPitch(const Note& n) const {
   return n.pitch + (it != edits_.notes.end() ? it->second.pitch_shift : 0);
 }
 
-juce::Rectangle<float> PianoRoll::blobRect(const Note& n) const {
+std::pair<double, double> PianoRoll::noteSeconds(const Note& n) const {
   double fs = analysis_ ? analysis_->frame_seconds() : 0.005, shift = 0, stretch = 1;
   if (auto it = edits_.notes.find(n.id); it != edits_.notes.end()) { shift = it->second.time_shift; stretch = it->second.stretch; }
-  double s = n.start * fs + shift, e = s + (n.end - n.start) * fs * stretch, m = displayedPitch(n);
-  float semitone = yOf(0) - yOf(1);
-  return {xOf(s), yOf(m) - semitone * 0.45f, std::max(3.0f, xOf(e) - xOf(s)), semitone * 0.9f};
+  const double s = n.start * fs + shift;
+  return {s, s + (n.end - n.start) * fs * stretch};
+}
+
+juce::Rectangle<float> PianoRoll::blobRect(const Note& n) const {
+  const auto [s, e] = noteSeconds(n); const double m = displayedPitch(n);
+  float semitone = yOf(0) - yOf(1), h = n.small ? 0.5f : 0.9f;  // small bits ("all" level): thinner blobs
+  return {xOf(s), yOf(m) - semitone * h / 2, std::max(3.0f, xOf(e) - xOf(s)), semitone * h};
 }
 
 const Note* PianoRoll::noteAt(juce::Point<float> p, bool* edge) const {
@@ -150,7 +155,8 @@ void PianoRoll::paint(juce::Graphics& g) {
   // blobs and the edited pitch curve on top
   for (auto& n : notes_) {
     auto r = blobRect(n); bool sel = selected_.count(n.id) > 0;
-    const float alpha = analysis_->mode == Mode::chords ? juce::jlimit(0.35f, 0.82f, 0.82f + float(n.level_db) / 40.0f) : 0.82f;
+    float alpha = analysis_->mode == Mode::chords ? juce::jlimit(0.35f, 0.82f, 0.82f + float(n.level_db) / 40.0f) : 0.82f;
+    if (n.small && !sel) alpha *= 0.55f;
     g.setColour((sel ? blobSel : blob).withAlpha(alpha)); g.fillRoundedRectangle(r, std::min(6.0f, r.getHeight() / 2));
     g.setColour((sel ? blobSel : blob).brighter(0.4f)); g.drawRoundedRectangle(r, std::min(6.0f, r.getHeight() / 2), 1.0f);
     auto it = edits_.notes.find(n.id); NoteEdit e = it != edits_.notes.end() ? it->second : NoteEdit{};
@@ -166,7 +172,7 @@ void PianoRoll::paint(juce::Graphics& g) {
       started = true;
     }
     g.setColour(edited.withAlpha(0.9f)); g.strokePath(p, juce::PathStrokeType(1.4f));
-    if (r.getWidth() > 46 && r.getHeight() > 10) {
+    if (!n.small && r.getWidth() > 46 && r.getHeight() > 10) {
       g.setColour(juce::Colour(0xff0d1013)); g.setFont(juce::jmin(12.0f, r.getHeight() - 1));
       g.drawText(note_name(displayedPitch(n)), r.reduced(5, 0), juce::Justification::centredLeft, false);
     }
@@ -191,6 +197,9 @@ void PianoRoll::mouseDown(const juce::MouseEvent& e) {
   if (e.mods.isShiftDown() || e.mods.isCommandDown()) {
     auto s = selected_; if (s.count(n->id)) s.erase(n->id); else s.insert(n->id); setSelection(s);
   } else if (!selected_.count(n->id)) setSelection({n->id});
+  if (playOnClick && e.getNumberOfClicks() == 1) {  // hear the note just clicked, as it sounds now
+    const auto [s, e] = noteSeconds(*n); session_.previewRange(s, e);
+  }
   const bool chords = analysis_ && analysis_->mode == Mode::chords;  // timing edits are voice-only
   drag_ = edge && !chords ? Drag::stretch : Drag::move; dragAnchor_ = n->id;
   dragOrigin_.clear(); for (int id : selected_) dragOrigin_[id] = edits_.notes.count(id) ? edits_.notes[id] : NoteEdit{};
@@ -326,8 +335,23 @@ EditorComponent::EditorComponent(Session& s) : session_(s), roll_(s) {
   addAndMakeVisible(snap_); addAndMakeVisible(reset_); addAndMakeVisible(tune_);
   modeL_.setText("Detect", juce::dontSendNotification); modeL_.setColour(juce::Label::textColourId, colours::dim);
   addAndMakeVisible(modeL_);
-  mode_.addItem("Automatic", 1); mode_.addItem("Voice (one note at a time)", 2); mode_.addItem("Chords (several notes)", 3);
+  mode_.addItem("Automatic", 1); mode_.addItem("Voice", 2); mode_.addItem("Chords", 3);
+  mode_.setTooltip("Voice: one note at a time (vocals, solo instruments). Chords: several notes at once (piano, guitar).");
   mode_.setSelectedId(1, juce::dontSendNotification); addAndMakeVisible(mode_);
+  detailL_.setText("Notes", juce::dontSendNotification); detailL_.setColour(juce::Label::textColourId, colours::dim);
+  addAndMakeVisible(detailL_);
+  detail_.addItem("Simple", 1); detail_.addItem("More", 2); detail_.addItem("All + blobs", 3);
+  detail_.setTooltip("Simple: fewer, longer notes. More: every clear note. All: every note plus the short and faint bits "
+                     "(slides, breaths, fragments) as small blobs. Your edits move along to the notes in the same place.");
+  detail_.setSelectedId(2, juce::dontSendNotification); addAndMakeVisible(detail_);
+  detail_.onChange = [this] {
+    const Detail want = detail_.getSelectedId() == 1 ? Detail::simple : detail_.getSelectedId() == 3 ? Detail::all : Detail::normal;
+    if (want == session_.edits().detail) return;
+    Edits e = roll_.liveEdits(); e.detail = want; session_.setEdits(e); roll_.setSelection({});
+  };
+  play_.setToggleState(true, juce::dontSendNotification); play_.setColour(juce::ToggleButton::textColourId, colours::text);
+  play_.onClick = [this] { roll_.playOnClick = play_.getToggleState(); if (!roll_.playOnClick) session_.stopPreview(); };
+  addAndMakeVisible(play_);
   mode_.onChange = [this] {
     const Mode want = mode_.getSelectedId() == 3 ? Mode::chords : mode_.getSelectedId() == 2 ? Mode::voice : Mode::automatic;
     if (want == session_.edits().analysis_mode) return;
@@ -382,6 +406,7 @@ void EditorComponent::updatePanel() {
   auto an = session_.analysis();
   if (an && an->mode == Mode::chords) formant_.setEnabled(false);  // formant edits are voice-only
   { const Mode m = session_.edits().analysis_mode; mode_.setSelectedId(m == Mode::chords ? 3 : m == Mode::voice ? 2 : 1, juce::dontSendNotification); }
+  { const Detail d = session_.edits().detail; detail_.setSelectedId(d == Detail::simple ? 1 : d == Detail::all ? 3 : 2, juce::dontSendNotification); }
   if (!smooth_.isMouseButtonDown()) smooth_.setValue(msToSmooth(session_.edits().transition_ms), juce::dontSendNotification);
   if (any) {
     NoteEdit e = roll_.liveEdits().notes.count(*sel.begin()) ? roll_.liveEdits().notes[*sel.begin()] : NoteEdit{};
@@ -404,7 +429,7 @@ void EditorComponent::timerCallback() {
     case Session::State::failed: s = "Analysis failed"; break;
     case Session::State::ready: {
       auto an = session_.analysis();
-      s = session_.renderPending() ? juce::String("Rendering...")
+      s = session_.findingNotes() ? juce::String("Finding notes...") : session_.renderPending() ? juce::String("Rendering...")
                                    : juce::String(int(session_.notes().size())) + " notes" + (an ? (an->mode == Mode::chords ? ", chords" : ", voice") : "")
                                      + (an && an->source.channel_count() > 1 ? ", stereo" : "")
                                      + (gridInfo_.isEmpty() ? juce::String() : ", " + gridInfo_);
@@ -423,17 +448,20 @@ void EditorComponent::resized() {
   auto r = getLocalBounds(); auto side = r.removeFromRight(260).reduced(14, 12);
   roll_.setBounds(r);
   title_.setBounds(side.removeFromTop(28)); status_.setBounds(side.removeFromTop(20));
-  side.removeFromTop(14); selectionInfo_.setBounds(side.removeFromTop(22)); side.removeFromTop(6);
+  side.removeFromTop(10); selectionInfo_.setBounds(side.removeFromTop(22)); play_.setBounds(side.removeFromTop(24)); side.removeFromTop(4);
   for (auto [l, s] : {std::pair<juce::Label*, juce::Slider*>{&driftL_, &drift_}, {&vibratoL_, &vibrato_}, {&formantL_, &formant_}, {&gainL_, &gain_}}) {
     l->setBounds(side.removeFromTop(18)); s->setBounds(side.removeFromTop(26)); side.removeFromTop(6);
   }
   auto row = side.removeFromTop(28); snap_.setBounds(row.removeFromLeft(row.getWidth() / 2 - 3)); row.removeFromLeft(6); reset_.setBounds(row);
-  side.removeFromTop(22); tuneL_.setBounds(side.removeFromTop(18));
+  side.removeFromTop(16); tuneL_.setBounds(side.removeFromTop(18));
   row = side.removeFromTop(26); key_.setBounds(row.removeFromLeft(70)); row.removeFromLeft(6); scale_.setBounds(row);
   side.removeFromTop(6); amountL_.setBounds(side.removeFromTop(18)); amount_.setBounds(side.removeFromTop(26));
   side.removeFromTop(8); tune_.setBounds(side.removeFromTop(30));
   side.removeFromTop(12); smoothL_.setBounds(side.removeFromTop(18)); smooth_.setBounds(side.removeFromTop(26));
-  side.removeFromTop(12); modeL_.setBounds(side.removeFromTop(18)); mode_.setBounds(side.removeFromTop(26));
+  side.removeFromTop(12);
+  { auto labels = side.removeFromTop(18), boxes = side.removeFromTop(26); const int w = (boxes.getWidth() - 8) / 2;
+    modeL_.setBounds(labels.removeFromLeft(w)); labels.removeFromLeft(8); detailL_.setBounds(labels);
+    mode_.setBounds(boxes.removeFromLeft(w)); boxes.removeFromLeft(8); detail_.setBounds(boxes); }
 }
 
 }  // namespace tonebox
