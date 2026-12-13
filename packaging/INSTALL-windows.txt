@@ -1,0 +1,26 @@
+Tonebox: pitch and timing editor for vocals (Windows 10 and 11, 64-bit)
+
+INSTALL
+1. Close your music app (FL Studio, Ableton, Reaper, Studio One, Cubase...).
+2. Unzip Tonebox-windows.zip. You get a folder called Tonebox.vst3.
+3. Move that whole Tonebox.vst3 folder to
+       C:\Program Files\Common Files\VST3\
+   (paste that path in the address bar of File Explorer; Windows asks for permission, click Continue).
+4. Open your music app and let it scan for new plug-ins
+   (FL Studio: Options > Manage plugins > Find more plugins).
+
+If Windows SmartScreen says "Windows protected your PC" when you open the zip: click "More info",
+then "Run anyway" / "Keep". The plug-in isn't signed with a paid certificate, that's all it means.
+
+USING IT IN FL STUDIO, ABLETON LIVE (no ARA): record first
+1. Put Tonebox on the vocal track (FL Studio: on the vocal's Mixer insert).
+2. Press Record in the Tonebox window, play the part, press Stop.
+3. Edit the notes. Playback then plays your edited take at the same song position.
+
+USING IT IN STUDIO ONE, CUBASE, REAPER (ARA: edits the clip directly, no recording needed)
+These apps connect to Tonebox through ARA. Add Tonebox to the vocal event or clip as an ARA extension
+(Studio One: right-click the event > Edit with Tonebox; Cubase: Extensions > Tonebox;
+Reaper: put it first in the track's FX chain). Its notes appear after a few seconds of analysis.
+
+PROBLEMS
+A diagnostics log is kept at %APPDATA%\Tonebox\Tonebox.log. Send it along when something goes wrong.

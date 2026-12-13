@@ -9,6 +9,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+if(MSVC)
+  # Windows: M_PI comes from <cmath> only with _USE_MATH_DEFINES; no min/max macros from windows.h;
+  # standard C++ rules (and/or keywords), UTF-8 sources, big object files for JUCE.
+  add_compile_definitions(_USE_MATH_DEFINES NOMINMAX)
+  add_compile_options(/permissive- /utf-8 /bigobj /MP)
+  set(TONEBOX_WARN /W3)
+else()
+  set(TONEBOX_WARN -Wall -Wextra)
+endif()
 
 # WORLD vocoder (BSD), compiled as a static library
 file(GLOB WORLD_SRC third_party/World/src/*.cpp)
@@ -19,7 +28,7 @@ target_include_directories(world PUBLIC third_party/World/src)
 add_library(tonebox_engine STATIC engine/audio.cpp engine/analysis.cpp engine/render.cpp engine/poly.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(tonebox_engine PUBLIC world Threads::Threads)
-target_compile_options(tonebox_engine PRIVATE -Wall -Wextra)
+target_compile_options(tonebox_engine PRIVATE ${TONEBOX_WARN})
 
 add_executable(tonebox cli/tonebox.cpp)
 target_link_libraries(tonebox tonebox_engine)

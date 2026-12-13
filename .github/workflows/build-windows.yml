@@ -1,0 +1,81 @@
+name: Build Windows plugin
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DTONEBOX_BUILD=${{ github.run_number }}
+
+      - name: Build (engine tests, VST3)
+        run: cmake --build build --config Release --target engine_tests tonebox_capture_test Tonebox_VST3 -- -m -v:minimal
+
+      - name: Engine tests
+        run: |
+          ./build/Release/engine_tests.exe
+          "$(find build -name tonebox_capture_test.exe -path "*Release*" | head -1)" examples/0-original.wav
+
+      - name: Package
+        run: |
+          VST=$(find build -type d -name "Tonebox.vst3" -path "*Release*" | head -1)
+          ls -R "$VST" | head -20
+          test -f "$VST/Contents/x86_64-win/Tonebox.vst3"
+          mkdir -p dist/pkg && cp -R "$VST" dist/pkg/ && cp packaging/INSTALL-windows.txt dist/pkg/INSTALL.txt
+          (cd dist/pkg && 7z a -tzip ../Tonebox-windows.zip Tonebox.vst3 INSTALL.txt > /dev/null)
+          cp packaging/INSTALL-windows.txt dist/
+          rm -rf dist/pkg; ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tonebox-windows
+          path: dist/
+
+      - name: Build Celemony's ARA test host (loads the plug-in the way Studio One or Cubase does)
+        run: |
+          cd third_party/ARA_SDK
+          cmake -P install_vst3sdk.cmake
+          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G "Visual Studio 17 2022" -A x64 -DARA_SETUP_DEBUGGING=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -m -v:minimal
+
+      - name: ARA test host against the Tonebox VST3
+        timeout-minutes: 15
+        run: |
+          TH=$(find "$RUNNER_TEMP/ara" -name ARATestHost.exe -type f | head -1)
+          VST=$(find "$PWD/build" -type d -name "Tonebox.vst3" -path "*Release*" | head -1)
+          mkdir -p ara-logs; FAIL=0
+          # same WAV workaround as on the Mac: the SDK's reader needs an iXML chunk to stop at the end of the file
+          WAV="$RUNNER_TEMP/test-ixml.wav"
+          python - "$PWD/examples/0-original.wav" "$WAV" <<'PY'
+          import struct, sys
+          d = bytearray(open(sys.argv[1], "rb").read())
+          d += b"iXML" + struct.pack("<I", 0)
+          d[4:8] = struct.pack("<I", len(d) - 8)
+          open(sys.argv[2], "wb").write(d)
+          PY
+          for tc in ContentReading PlaybackRendering Archiving EditorView; do
+            echo "::group::$tc"
+            timeout 90 "$TH" -vst3 "$VST" -test $tc -file "$WAV" > "ara-logs/$tc.log" 2>&1; rc=$?
+            tail -30 "ara-logs/$tc.log"; echo "::endgroup::"
+            echo "$tc: exit $rc" | tee -a ara-logs/summary.txt
+            [ $rc -eq 0 ] || FAIL=1
+          done
+          cat "$APPDATA/Tonebox/Tonebox.log" 2>/dev/null | tail -80 | tee ara-logs/tonebox-plugin.log
+          exit $FAIL
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ara-test-logs-windows
+          path: ara-logs/
