@@ -17,7 +17,7 @@ jobs:
           submodules: recursive
 
       - name: Configure
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DTONEBOX_BUILD=${{ github.run_number }}
+        run: cmake -S . -B build -A x64 -DTONEBOX_BUILD=${{ github.run_number }}
 
       - name: Build (engine tests, VST3)
         run: cmake --build build --config Release --target engine_tests tonebox_capture_test Tonebox_VST3 -- -m -v:minimal
@@ -46,7 +46,7 @@ jobs:
         run: |
           cd third_party/ARA_SDK
           cmake -P install_vst3sdk.cmake
-          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G "Visual Studio 17 2022" -A x64 -DARA_SETUP_DEBUGGING=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -A x64 -DARA_SETUP_DEBUGGING=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -m -v:minimal
 
       - name: ARA test host against the Tonebox VST3
