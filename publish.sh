@@ -17,7 +17,7 @@ publish() {
   local A="$TMP/$file"
   [ -f "$A" ] || { echo "$art build has no $file" >&2; rm -rf "$TMP"; return 1; }
   case "$file" in
-    *.tar.gz) tar -tzf "$A" | grep -qx "$inside" ;;
+    *.tar.gz) tar -tzf "$A" | grep -x "$inside" > /dev/null ;;  # not grep -q: it stops early and tar then fails under pipefail
     *.zip) python3 -c "import sys,zipfile; sys.exit(0 if sys.argv[2] in zipfile.ZipFile(sys.argv[1]).namelist() else 1)" "$A" "$inside" ;;
   esac || { echo "$file looks wrong" >&2; rm -rf "$TMP"; return 1; }
   local VERSION; VERSION=$(cat "$TMP/version.txt" 2>/dev/null || echo "0.1.$NUM")
@@ -35,5 +35,7 @@ publish() {
   echo "published Tonebox $VERSION ($art)"
 }
 
-publish build-mac.yml Tonebox-mac Tonebox-mac.tar.gz "Tonebox.component/Contents/MacOS/Tonebox" version.txt run-mac.txt
-publish build-windows.yml Tonebox-windows Tonebox-windows.zip "Tonebox.vst3/Contents/x86_64-win/Tonebox.vst3" version-windows.txt run-windows.txt
+FAIL=0
+publish build-mac.yml Tonebox-mac Tonebox-mac.tar.gz "Tonebox.component/Contents/MacOS/Tonebox" version.txt run-mac.txt || FAIL=1
+publish build-windows.yml Tonebox-windows Tonebox-windows.zip "Tonebox.vst3/Contents/x86_64-win/Tonebox.vst3" version-windows.txt run-windows.txt || FAIL=1
+exit $FAIL
