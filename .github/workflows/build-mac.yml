@@ -32,9 +32,9 @@ jobs:
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           auval -v aufx Tbx1 Jksh
           mkdir -p dist && cp -R "$AU" "$VST" dist/
-          cp packaging/INSTALL.txt dist/
+          cp packaging/INSTALL.txt packaging/THIRD_PARTY_NOTICES.txt LICENSE dist/
           # tar keeps the executable bits (artifact zips lose them); this is what the install command downloads
-          tar -czf Tonebox-mac.tar.gz -C dist Tonebox.component Tonebox.vst3 INSTALL.txt
+          tar -czf Tonebox-mac.tar.gz -C dist Tonebox.component Tonebox.vst3 INSTALL.txt THIRD_PARTY_NOTICES.txt LICENSE
           mv Tonebox-mac.tar.gz dist/
           echo "0.1.$(git rev-list --count HEAD)" > dist/version.txt
           mkdir -p ~/Library/Audio/Plug-Ins/VST3 && cp -R "$VST" ~/Library/Audio/Plug-Ins/VST3/
