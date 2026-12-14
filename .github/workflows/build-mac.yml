@@ -6,8 +6,10 @@ on:
 
 jobs:
   mac:
-    runs-on: macos-latest      # Apple Silicon
-    timeout-minutes: 60
+    # Intel runner, universal build (Apple Silicon + Intel in one file): GitHub's Apple Silicon runners were often
+    # unavailable ("job was not acquired"). The tests, auval and the ARA test host run the Intel half here.
+    runs-on: macos-15-intel
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,13 +17,13 @@ jobs:
           fetch-depth: 0   # full history: the build number is the commit count, the same on Mac and Windows
 
       - name: Configure
-        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DTONEBOX_BUILD=$(git rev-list --count HEAD)
+        run: cmake -S . -B build -G Xcode "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DTONEBOX_BUILD=$(git rev-list --count HEAD)
 
       - name: Build (engine tests, AU, VST3)
         run: cmake --build build --config Release --target engine_tests tonebox_capture_test Tonebox_AU Tonebox_VST3 -- -quiet
 
       - name: Engine tests
-        run: cd build && ./Release/engine_tests && "$(find . -path "*MacOS*" -prune -o -name tonebox_capture_test -type f -print | head -1)" ../examples/0-original.wav
+        run: cd build && ./Release/engine_tests && "$(find . -path "*MacOS*" -prune -o -path "*_artefacts/*" -name tonebox_capture_test -type f -print | head -1)" ../examples/0-original.wav
 
       - name: Sign (ad-hoc) and validate the AU like Logic does
         run: |
@@ -52,7 +54,7 @@ jobs:
           # their CMake wants an SDK path with the version in its name (MacOSX26.6.sdk, not MacOSX.sdk)
           SDK="$(dirname "$(xcrun --sdk macosx --show-sdk-path)")/MacOSX$(xcrun --sdk macosx --show-sdk-version).sdk"
           ls -d "$SDK"
-          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64 -DARA_SETUP_DEBUGGING=OFF -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -S ARA_Examples -B "$RUNNER_TEMP/ara" -G Xcode "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DARA_SETUP_DEBUGGING=OFF -DCMAKE_OSX_SYSROOT="$SDK" -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build "$RUNNER_TEMP/ara" --config Release --target ARATestHost -- -quiet CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO
 
       - name: ARA test host against Tonebox (AU like Logic, VST3 like Studio One/Cubase)
