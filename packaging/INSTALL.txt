@@ -1,4 +1,4 @@
-Tonebox: pitch and timing editor for vocals (Apple Silicon Macs: M1, M2, M3, M4...)
+Tonebox: pitch and timing editor for vocals (any Mac from macOS 12: Apple Silicon and Intel)
 
 EASIEST INSTALL
 Quit Logic and Ableton, open Terminal (Cmd+Space, type "Terminal") and paste this one line:
